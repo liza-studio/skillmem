@@ -565,47 +565,101 @@ def reindex_lexical(ctx: click.Context) -> None:
 
 
 @main.command("hooks-status")
-@click.option("--lines", default=4000, show_default=True,
+@click.option("--lines", default=4000, show_default=True, type=click.IntRange(min=1),
               help="How much of the tail of the hook log to read.")
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
 def hooks_status(lines: int, fmt: str) -> None:
-    """What the hooks have actually been doing: last run, skips, failures.
+    """What the hooks have actually been doing: runs, skips, failures.
 
     Every hook swallows its own errors so it can never break a session, which
     also means a hook that silently stopped working looks exactly like one with
     nothing to do. This is where you see the difference.
+
+    Each invocation writes one line when it ends, with a status: ok, empty
+    (nothing to show), skip or failed. The counts are those statuses over the
+    window printed first. Lines an older skillmem wrote have no status and are
+    not one per invocation: they are counted as lines, nothing more.
     """
-    from .hooks import _hook_log_path, _state_dir
+    from .hooks import (STATUS_EMPTY, STATUS_FAILED, STATUS_OK, STATUS_SKIP,
+                        _hook_log_path, _state_dir)
     log = _hook_log_path()
-    rows: list[list[str]] = []
+    total, tail = 0, []
     if log.is_file():
         with log.open(encoding="utf-8", errors="replace") as fh:
-            tail = fh.readlines()[-lines:]
-        rows = [ln.rstrip("\n").split("\t") for ln in tail if "\t" in ln]
+            everything = fh.readlines()
+        total, tail = len(everything), everything[-lines:]
+    counted = {STATUS_OK: "ok", STATUS_EMPTY: "empty", STATUS_SKIP: "skipped",
+               STATUS_FAILED: "failed"}
     per: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        if len(r) < 2:
-            continue
-        name = r[1]
-        rest = " ".join(r[3:]) if len(r) > 3 else ""
-        e = per.setdefault(name, {"runs": 0, "last": "", "last_detail": "",
-                                  "skipped": 0, "failed": 0})
-        e["runs"] += 1
-        e["last"], e["last_detail"] = r[0], rest[:120]
-        if rest.startswith("skip") or ":busy" in rest or "debounce" in rest:
-            e["skipped"] += 1
-        if ("empty/failed" in rest or rest.startswith("error")
-                or "timeout" in rest or "failed" in rest):
-            e["failed"] += 1
+    legacy: dict[str, dict[str, Any]] = {}
+    events: list[dict[str, Any]] = []
+    legacy_stamps: list[str] = []
+    unreadable = 0
+    for ln in tail:
+        ln = ln.rstrip("\n")
+        if ln.startswith("{"):
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                ev = None
+            if not (isinstance(ev, dict) and isinstance(ev.get("hook"), str)
+                    and isinstance(ev.get("status"), str)):
+                unreadable += 1
+                continue
+            events.append(ev)
+            e = per.setdefault(ev["hook"], {
+                "runs": 0, "ok": 0, "empty": 0, "skipped": 0, "failed": 0, "other": 0,
+                "last": "", "last_status": "", "last_detail": "", "last_ms": None,
+                "last_failure": None, "by_event": {}})
+            e["runs"] += 1
+            e[counted.get(ev["status"], "other")] += 1
+            reason = str(ev.get("reason") or "")[:200]
+            e["last"], e["last_status"] = str(ev.get("ts") or ""), ev["status"]
+            e["last_detail"], e["last_ms"] = reason, ev.get("ms")
+            failed = ev["status"] == STATUS_FAILED
+            if failed:
+                e["last_failure"] = {"ts": e["last"], "reason": reason,
+                                     "id": str(ev.get("id") or "")}
+            if ev.get("event"):        # Stop and SessionEnd share session-recap
+                by = e["by_event"].setdefault(str(ev["event"]), {"runs": 0, "failed": 0})
+                by["runs"] += 1
+                by["failed"] += failed
+        elif "\t" in ln:
+            r = ln.split("\t")
+            old = legacy.setdefault(r[1], {"lines": 0, "last": ""})
+            old["lines"] += 1
+            old["last"] = r[0]
+            legacy_stamps.append(r[0])
+        elif ln.strip():
+            unreadable += 1
+    # Lines land in the order hooks got to the file, not the order they ended.
+    stamps = [str(ev.get("ts") or "") for ev in events]
+    try:
+        from datetime import datetime
+        stamps.sort(key=lambda ts: datetime.fromisoformat(ts).timestamp())
+    except (ValueError, OverflowError, OSError):
+        pass            # a stamp that is not a time: file order
     report = {
         "log": str(log),
         "log_exists": log.is_file(),
         "state_dir": str(_state_dir()),
         "recap_stamps": len(list((_state_dir() / "recap-stamps").glob("*.stamp")))
         if (_state_dir() / "recap-stamps").is_dir() else 0,
-        "ledgers": len(list((_state_dir() / "injected").glob("*.txt")))
+        "ledgers": len(list((_state_dir() / "injected").glob("*.jsonl")))
         if (_state_dir() / "injected").is_dir() else 0,
+        # what the counts below were taken over: the log's tail, not all time
+        "window": {
+            "from": stamps[0] if stamps else None,
+            "to": stamps[-1] if stamps else None,
+            "events": len(events),
+            "legacy_lines": len(legacy_stamps),
+            "unreadable_lines": unreadable,
+            "lines_read": len(tail),
+            "lines_in_log": total,
+        },
         "hooks": per,
+        "legacy": {"from": legacy_stamps[0], "to": legacy_stamps[-1], "hooks": legacy}
+        if legacy else None,
     }
     if fmt == "json":
         click.echo(json.dumps(report, ensure_ascii=False, indent=2, default=str))
@@ -613,15 +667,39 @@ def hooks_status(lines: int, fmt: str) -> None:
     click.echo(f"log: {report['log']}" + ("" if report["log_exists"] else "  (MISSING)"))
     click.echo(f"state: {report['state_dir']}  stamps={report['recap_stamps']} "
                f"ledgers={report['ledgers']}")
-    if not per:
+    w = report["window"]
+    read = (f"last {w['lines_read']} of {w['lines_in_log']} lines"
+            if w["lines_read"] < w["lines_in_log"] else f"all {w['lines_in_log']} lines")
+    if events:
+        click.echo(f"window: {_as_seen(w['from'])} .. {_as_seen(w['to'])}  events={w['events']}  ({read})")
+    else:
+        click.echo(f"window: events=0  ({read})")
+    if unreadable:
+        click.echo(f"unreadable lines: {unreadable}")
+    if not per and not legacy:
         click.echo("no hook activity in the log tail — hooks may not be wired "
                    "(check `skillmem init` and ~/.claude/settings.json)")
         return
     for name, e in sorted(per.items()):
-        click.echo(f"{name:<16} runs={e['runs']:<5} skipped={e['skipped']:<5} "
-                   f"failed={e['failed']:<5} last={e['last']}")
-        if e["last_detail"]:
-            click.echo(f"{'':<16} └ {e['last_detail']}")
+        click.echo(f"{_as_seen(name):<16} runs={e['runs']:<5} ok={e['ok']:<5} empty={e['empty']:<5} "
+                   f"skipped={e['skipped']:<5} failed={e['failed']:<5}"
+                   + (f" other={e['other']}" if e["other"] else ""))
+        took = f" {e['last_ms']}ms" if isinstance(e["last_ms"], int) else ""
+        click.echo(f"{'':<16} └ last {_as_seen(e['last'])} {_as_seen(e['last_status'])}{took}"
+                   + (f": {_as_seen(e['last_detail'])}" if e["last_detail"] else ""))
+        if e["last_failure"] and e["last_status"] != STATUS_FAILED:
+            click.echo(f"{'':<16} └ last failure {_as_seen(e['last_failure']['ts'])}: "
+                       f"{_as_seen(e['last_failure']['reason'])}")
+        if e["by_event"]:
+            click.echo(f"{'':<16} └ " + "  ".join(
+                f"{_as_seen(k)}: runs={v['runs']} failed={v['failed']}"
+                for k, v in sorted(e["by_event"].items())))
+    if legacy:
+        old = report["legacy"]
+        click.echo(f"old-format lines, {_as_seen(old['from'])} .. {_as_seen(old['to'])} — "
+                   f"line counts, not invocations; no status to count failures by:")
+        for name, e in sorted(legacy.items()):
+            click.echo(f"{_as_seen(name):<16} lines={e['lines']:<5} last={_as_seen(e['last'])}")
 
 
 @main.command("export-all")

@@ -1270,7 +1270,7 @@ INV-10. **(probe)**: the three inputs in INV-10.
 
 *Recommended:* one guard, not one per site. `hook_group` becomes a
 `click.Group` subclass whose `invoke` catches `Exception`, appends
-`error <hook> <type>` to `hooks.log` (`_log_line`) and exits 0. `inject` is
+`error <hook> <type>` to `hooks.log` (since 0.14 a `failed` event, `_event_end`) and exits 0. `inject` is
 wrapped the same way; its try at cli.py:347–351 then goes away. Add the
 property test from INV-10 to keep it closed.
 
@@ -1451,7 +1451,8 @@ deleted"; after a dump restore gives a pack skill another author, every
 re-install of that pack refuses it; `cat --history` prints `by=` with the
 framed author on the lines below. *Ninth review:* the hooks' fail-open
 boundary writes no `hooks.log` line, so `hooks-status` cannot tell a hook that
-failed from one never run; `skillmem search` hides `kind='note'`, `write`'s
+failed from one never run (*fixed in 0.14:* the boundary writes one event
+per invocation, with a status); `skillmem search` hides `kind='note'`, `write`'s
 default, by default; `find_conflicts` sends an arbitrary 32 of a text's words
 to FTS (the set varies with hash seed); `▷ ▹ ► ➤ ⊳` are not in INV-07's look-alike
 class. *Eighteenth review:* `trust` pins the hash it showed, not the
@@ -1468,7 +1469,8 @@ an insert default, decides the origin of an existing record on a text
 change (a `feedback` record becomes `derived`; *fixed at the r08 opus review*,
 with its `import-vault --kind` twin); MCP normalises a visibility
 (`" Public "`) that HTTP refuses with 422; rotating `hooks.log` loses a
-line another hook appends during the rotation. *r04 review:* an
+line another hook appends during the rotation (*narrowed in 0.14:* appends and the rotation share a
+lock a hook waits 50 ms for, then appends without it). *r04 review:* an
 agent-chosen `kind` (up to 32 characters, no newline) is shown unframed
 like the slug; a hook serving rows whose body files are missing writes a
 stderr line per row, not one (INV-10); the library `upsert` takes a bool,

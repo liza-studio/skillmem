@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **`hooks-status` counts by status, not by words in a line.** It called a
+  hook failed when its log line contained `timeout`, `failed` or `error`, so a
+  recalled slug such as `skill-retry-on-timeout` was a failure; a recap timeout
+  wrote two lines and was two failures; a hook that left early or crashed wrote
+  none. Every invocation now writes one JSON line to `hooks.log` when it ends:
+  an id, the hook, the Claude Code event (`Stop` and `SessionEnd` are told
+  apart), the session, a status (`ok`, `empty`, `skip`, `failed`), the reason
+  and the duration. A crash and the hook's own watchdog are `failed` events.
+  The report, text and JSON, starts with the window it counted over (first and
+  last event, number of events, how much of the log was read). Lines from an
+  older version are shown as line counts only: they have no status and are not
+  one per invocation. The log is no longer TSV; a script that parsed it reads
+  JSON lines now. A recall whose search itself failed is `failed`, not an
+  empty result; a recap with no `claude` on PATH is `failed`, not a skip.
+  `inject` and `skillmem recap` (event `Manual`) write events too. Appends and
+  the log's rotation share a lock, so a rotation does not drop a line another
+  hook wrote meanwhile, unless that hook waited 50 ms for the lock and went
+  ahead without it; the count of dedup ledgers reads the files recall writes.
+  Still no line: a hook killed from outside (Claude Code's own timeout), a
+  hook run with no `HOME`, and a watchdog firing while the line is being
+  written. `skillmem recap` reports a timeout as a timeout, not
+  as `model-failed rc=-1`.
+
 - **`test_passed` over MCP has to be witnessed.** `mem_reinforce` took it on the
   agent's word. A new PostToolUse hook on Bash, `test-witness`, records when a
   test runner run alone succeeded; without one in the last 10 minutes the call

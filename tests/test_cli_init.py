@@ -135,7 +135,8 @@ def test_hooks_status_reads_the_log(tmp_path, monkeypatch):
     out = CliRunner().invoke(cli_main, ["hooks-status"], catch_exceptions=False)
     assert out.exit_code == 0
     assert "auto-recall" in out.output and "session-recap" in out.output
-    assert "skipped=1" in out.output
+    # lines from before 0.14 carry no status: counted as lines, not judged
+    assert "lines=2" in out.output and "skipped=1" not in out.output
 
 
 def test_search_widens_past_a_wall_of_notes(tmp_path, monkeypatch):

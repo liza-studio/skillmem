@@ -70,8 +70,14 @@ class HookCommand(click.Command):
         # state. An optional hook should do nothing in that environment.
         if os.name != "nt" and not os.environ.get("HOME"):
             return None
-        watchdog = threading.Timer(
-            50 if self.name == "session-recap" else 5, os._exit, args=(0,))
+        event = _event_begin(self.name or "")
+        limit = 50 if self.name == "session-recap" else 5
+        dying = threading.Lock()
+
+        def die(*from_signal: Any) -> None:
+            _watchdog_exit(event, limit, dying, bool(from_signal))
+
+        watchdog = threading.Timer(limit, die)
         watchdog.daemon = True
         watchdog.start()
         # A regex can hold the GIL, preventing even the watchdog thread from
@@ -79,21 +85,52 @@ class HookCommand(click.Command):
         alarm = (hasattr(signal, "setitimer")
                  and threading.current_thread() is threading.main_thread())
         if alarm:
-            previous_handler = signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+            previous_handler = signal.signal(signal.SIGALRM, die)
             previous_timer = signal.setitimer(signal.ITIMER_REAL, watchdog.interval)
         try:
             _utf8_stdio()   # every hook and `inject`: the hook group's callback missed inject
             with redirect_stdout(io.StringIO()) as output:
                 result = super().invoke(ctx)
             click.echo(output.getvalue(), nl=False)
+            if not event["status"]:   # the hook did not say: it showed something, or not
+                event["status"] = STATUS_OK if output.getvalue().strip() else STATUS_EMPTY
+            _event_end(event)
             return result
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as exc:
+            # the type only: a message can quote the input (INV-10)
+            _event_end(event, STATUS_FAILED, f"error {type(exc).__name__}")
             return None
         finally:
+            _event_forget(event)
             watchdog.cancel()
             if alarm:
                 signal.setitimer(signal.ITIMER_REAL, *previous_timer)
                 signal.signal(signal.SIGALRM, previous_handler)
+
+
+def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
+                   from_signal: bool) -> None:
+    """Report the kill, then exit. The timer and the alarm fire together: the
+    first one reports, and the other must not cut its line short."""
+    if not dying.acquire(blocking=False):
+        if from_signal:
+            # The alarm must exit whatever the timer thread is doing: this is
+            # the main thread, and if it went back to a regex that holds the
+            # GIL the timer thread would never get to its own exit. Sleeping
+            # lets it finish the line first.
+            time.sleep(0.6)
+            os._exit(0)
+        return          # the alarm's handler is exiting
+    # The log is a file too, and a stuck file is what this guards against:
+    # the exit does not wait for it longer than this.
+    try:
+        writer = threading.Thread(
+            target=_event_end, daemon=True,
+            args=(event, STATUS_FAILED, f"watchdog after {limit}s"))
+        writer.start()
+        writer.join(0.5)
+    finally:
+        os._exit(0)     # whatever became of the line
 
 
 class HookGroup(click.Group):
@@ -117,9 +154,11 @@ def _read_input() -> dict[str, Any]:
             return {}
         raw = raw.decode("utf-8")
         data = json.loads(raw) if raw.strip() else {}
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    _event_input(data)
+    return data
 
 
 def _emit(event: str, context: str) -> None:
@@ -149,20 +188,122 @@ def _hook_log_path() -> Path:
     return Path(override).expanduser() if override else _state_dir() / "hooks.log"
 
 
-def _log_line(*fields: Any) -> None:
-    """TSV hit-rate log with rotation (>2MB → keep the last 2000 lines)."""
+def _append_log(line: str) -> None:
+    """One line to the hook log, with rotation (>2MB → keep the last 2000 lines)."""
+    lock = None
     try:
         path = _hook_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > HOOK_LOG_MAX_BYTES:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Rotation reads the file and replaces it: a line another hook appended
+        # in between was lost. Appends and the rotation take one lock, for a
+        # moment; a hook that cannot get it appends anyway and leaves the
+        # rotation to the next one.
+        for _ in range(10):
+            lock = _try_lock(path.with_name(path.name + ".lock"))
+            if lock is not None:
+                break
+            time.sleep(0.005)
+        if (lock is not None and path.exists()
+                and path.stat().st_size > HOOK_LOG_MAX_BYTES):
+            # "\n" only: splitlines() also cuts at U+2028, which JSON leaves as it is
+            lines = [ln for ln in path.read_text(
+                encoding="utf-8", errors="replace").split("\n") if ln]
             from .export import _publish   # hooks-status reads it: renamed, not rewritten (INV-16)
             _publish(path, ("\n".join(lines[-HOOK_LOG_KEEP_LINES:]) + "\n").encode("utf-8"))
-        stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         with path.open("a", encoding="utf-8") as fh:
-            fh.write("\t".join(str(f) for f in (stamp, *fields)) + "\n")
+            fh.write(line + "\n")
     except Exception:
         pass  # logging must never crash the hook
+    finally:
+        try:
+            _release(lock)
+        except Exception:
+            pass
+
+
+# The hook log holds one line per invocation, written when it ends: a JSON
+# object with the invocation's id, the hook, the Claude Code event it ran for,
+# a status and a reason. `hooks-status` counts by the status. Before 0.14 the
+# log was TSV with no status, several lines for one run and none for others.
+STATUS_OK = "ok"            # did its work: showed, wrote or recorded something
+STATUS_EMPTY = "empty"      # did its work and had nothing to show
+STATUS_SKIP = "skip"        # decided not to run; the reason says why
+STATUS_FAILED = "failed"    # an error, a timeout, a refused write, the watchdog
+_REASON_MAX = 200
+
+# The invocation in flight. A hook is one process and one invocation.
+_event: dict[str, Any] | None = None
+
+
+def _event_begin(hook: str) -> dict[str, Any]:
+    global _event
+    try:
+        ident = os.urandom(6).hex()
+    except Exception:       # this runs before the hook's fail-open boundary
+        ident = f"{os.getpid():x}-{time.monotonic_ns():x}"
+    _event = {"id": ident, "hook": hook, "event": "", "session": "",
+              "status": "", "reason": "", "detail": {}, "notes": [],
+              "started": time.monotonic(), "once": threading.Lock()}
+    return _event
+
+
+def _event_input(data: dict[str, Any]) -> None:
+    """Which session and which Claude Code event (Stop, SessionEnd, …) this is."""
+    if _event is not None:
+        _event["event"] = str(data.get("hook_event_name") or "")[:32]
+        _event["session"] = str(data.get("session_id") or "")[:8]
+
+
+def _outcome(status: str, reason: str = "", **detail: Any) -> None:
+    """How this invocation ended. The last call wins; the boundary writes it."""
+    if _event is not None:
+        _event.update(status=status, reason=reason)
+        _event["detail"].update(detail)
+
+
+def _note(text: str) -> None:
+    """Something worth knowing about a run that is not how it ended."""
+    if _event is not None:
+        _event["notes"].append(text)
+
+
+def _event_forget(event: dict[str, Any]) -> None:
+    """The boundary that began the invocation ends it. Not `_event_end`: the
+    watchdog writes the line while the hook is still running, and a hook that
+    then looked like no invocation at all would start a second one."""
+    global _event
+    if _event is event:
+        _event = None
+
+
+def _event_end(event: dict[str, Any], status: str | None = None,
+               reason: str | None = None) -> None:
+    """Write the invocation's one line. Whoever comes second writes nothing:
+    the watchdog and a normal return can both get here."""
+    if not event["once"].acquire(blocking=False):
+        return
+    # Locals: the watchdog writes while the hook still runs, and the hook's
+    # own `_outcome` must not turn the kill into an `ok`.
+    if status is None:
+        status, reason = event["status"] or STATUS_EMPTY, event["reason"]
+    try:
+        record = {
+            "v": 1,
+            "ts": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "id": event["id"], "hook": event["hook"], "event": event["event"],
+            "session": event["session"],
+            "status": status,
+            "reason": str(reason or "")[:_REASON_MAX],
+            "ms": int((time.monotonic() - event["started"]) * 1000),
+        }
+        for key, value in dict(event["detail"]).items():   # the hook may still be writing it
+            record.setdefault(key, value)
+        if event["notes"]:
+            record["notes"] = [str(n)[:_REASON_MAX] for n in event["notes"]]
+        line = json.dumps(record, ensure_ascii=False, default=str)
+    except Exception:
+        return
+    _append_log(line)
 
 
 def _safe_session(session_id: str) -> str:
@@ -472,6 +613,17 @@ def plan_budget(
     return [(h, k) for h, k, _r in best if k]
 
 
+def _recall_outcome(context: str, errors: list[str], **detail: Any) -> None:
+    """Nothing to show because nothing matched is `empty`; nothing to show
+    because the search itself failed is a hook that stopped working."""
+    if errors:
+        detail["search_errors"] = len(errors)
+    if errors and not context.strip():
+        _outcome(STATUS_FAILED, f"error search {errors[0]}", **detail)
+    else:
+        _outcome(STATUS_OK if context.strip() else STATUS_EMPTY, **detail)
+
+
 def _recall_sections(
     conn,
     query: str,
@@ -485,6 +637,7 @@ def _recall_sections(
     min_strength: float = 0.0,
     budget: int | None = None,
     emitted_slugs: list[str] | None = None,
+    errors: list[str] | None = None,
 ) -> str:
     """Shared composer for auto-recall / tool-recall: feedback + skills sections.
 
@@ -510,7 +663,9 @@ def _recall_sections(
         # silence the approved ones
         try:
             return fetch()
-        except Exception:
+        except Exception as exc:
+            if errors is not None:      # the log tells a broken search from no match
+                errors.append(type(exc).__name__)
             return []
 
     def _read_all() -> tuple[list[dict[str, Any]], ...]:
@@ -684,10 +839,12 @@ def pending_rules(ctx: click.Context) -> None:
     # offered every rule any session had touched since — a wall of old text.
     since = ledger.get("turn_at") or _session_started(transcript)
     if not isinstance(since, (int, float)):
+        _outcome(STATUS_SKIP, "skip:no-turn")
         return
     try:
         conn = _connect(ctx)
-    except Exception:
+    except Exception as exc:
+        _outcome(STATUS_FAILED, f"error {type(exc).__name__}")
         return
     # Claude Code's auto-memory writes .md files; without this they reached the
     # database only on a manual `skillmem migrate`.
@@ -730,7 +887,9 @@ def pending_rules(ctx: click.Context) -> None:
     ledger.update(offered=sorted(offered), pending=pending)
     _write_pending(session_id, ledger)
     if not blocks and not too_long:
+        _outcome(STATUS_EMPTY)
         return
+    _outcome(STATUS_OK, "offered", n=len(blocks), deferred=len(too_long))
     # A question, in both languages, with the answer spelled out: a person who
     # never read the docs must know what to type. Not "yes"/"да": people say
     # that to the agent's own questions, and the hook would swallow the reply.
@@ -802,8 +961,10 @@ def auto_recall(ctx: click.Context) -> None:
         pass
 
     if _owner_approval(ctx, session_id, prompt):
+        _outcome(STATUS_OK, "approval")
         return
     if len(prompt) < 10:
+        _outcome(STATUS_SKIP, "skip:short-prompt")
         return
     prompt = prompt[:2000]    # the head says what it is about; a pasted log outlived the timeout
     query = _clean_query(prompt)
@@ -812,8 +973,9 @@ def auto_recall(ctx: click.Context) -> None:
 
     conn = _connect(ctx)
     slugs: list[str] = []
+    errors: list[str] = []
     context = _recall_sections(
-        conn, query, seen=set(),
+        conn, query, seen=set(), errors=errors,
         skills_limit=2, fb_limit=3, body_chars=400,
         fb_header="### Relevant feedback:",
         skills_header="### Relevant skills (how this was done before):",
@@ -821,8 +983,8 @@ def auto_recall(ctx: click.Context) -> None:
         emitted_slugs=slugs,
     )
     _append_seen(session_id, slugs)
-    _log_line("auto-recall", session_id[:8], len(prompt), len(slugs),
-              ",".join(slugs), len(context))
+    _recall_outcome(context, errors, prompt_chars=len(prompt), n=len(slugs),
+                    slugs=list(slugs), chars=len(context))
     if not context.strip():
         return
     _emit("UserPromptSubmit", f"📚 Auto-recall from memory (apply if relevant):\n\n{context}")
@@ -841,6 +1003,7 @@ def tool_recall(ctx: click.Context) -> None:
     session_id = str(data.get("session_id") or "unknown")
     tool_input = data.get("tool_input")
     if not isinstance(tool_input, dict):
+        _outcome(STATUS_SKIP, "skip:no-tool-input")
         return
 
     if tool_name == "Bash":
@@ -849,8 +1012,10 @@ def tool_recall(ctx: click.Context) -> None:
         query = str(tool_input.get("file_path")
                     or tool_input.get("notebook_path") or "")[:200]
     else:
+        _outcome(STATUS_SKIP, "skip:other-tool", tool=tool_name[:40])
         return
     if len(query) < 5:
+        _outcome(STATUS_SKIP, "skip:short-query", tool=tool_name[:40])
         return
     query = _clean_query(query)
 
@@ -862,8 +1027,9 @@ def tool_recall(ctx: click.Context) -> None:
         conn = _connect(ctx)
         seen = _read_seen(session_id)
         slugs: list[str] = []
+        errors: list[str] = []
         context = _recall_sections(
-            conn, query, seen=seen,
+            conn, query, seen=seen, errors=errors,
             skills_limit=2, fb_limit=2, body_chars=250,
             fb_header="### Rules/warnings from feedback:",
             skills_header="### Similar past tasks (skills):",
@@ -875,8 +1041,8 @@ def tool_recall(ctx: click.Context) -> None:
         if prev is None:
             os.environ.pop("MEM_SEMANTIC", None)
     _append_seen(session_id, slugs)
-    _log_line("tool-recall", session_id[:8], tool_name, len(slugs),
-              ",".join(slugs), len(context))
+    _recall_outcome(context, errors, tool=tool_name[:40], n=len(slugs),
+                    slugs=list(slugs), chars=len(context))
     if not context.strip():
         return
     _emit("PreToolUse", f"🔧 Tool-recall (context for {tool_name}):\n{context}")
@@ -920,15 +1086,18 @@ def test_witness(ctx: click.Context) -> None:
             # interrupted, moved to the background, or a tolerated non-zero exit
             or any(response.get(k) for k in ("interrupted", "backgroundTaskId",
                                              "timedOutAfterMs", "returnCodeInterpretation"))):
+        _outcome(STATUS_SKIP, "skip:not-a-finished-bash-call")
         return
     command = tool_input.get("command")
     if not isinstance(command, str):
+        _outcome(STATUS_SKIP, "skip:no-command")
         return
     command = command.replace("2>&1", "").strip()
     if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & set(command.split()):
+        _outcome(STATUS_SKIP, "skip:not-a-test-run")
         return
     S.witness_path((ctx.obj or {}).get("db_path")).touch()
-    _log_line("test-witness", str(data.get("session_id") or "unknown")[:8])
+    _outcome(STATUS_OK, "witnessed")
 
 
 # --------------------------------------------------------------------------- #
@@ -942,6 +1111,7 @@ def mcp_guard() -> None:
     conf = Path.home() / ".claude.json"
     base = Path.home() / ".claude" / "mcp-baseline.txt"
     if not conf.exists() or not base.exists():
+        _outcome(STATUS_SKIP, "skip:no-baseline")
         return
     actual = set((json.loads(conf.read_text(encoding="utf-8")).get("mcpServers") or {}).keys())
     expected = {
@@ -991,6 +1161,7 @@ def session_history() -> None:
     _prune_dedup_files()
     memory_dir = _memory_dir_for(data)
     if memory_dir is None:
+        _outcome(STATUS_SKIP, "skip:no-memory-dir")
         return
     def mtime(p: Path) -> float:
         try:
@@ -1263,13 +1434,14 @@ def _filter_transcript(path: Path) -> str:
 def session_recap() -> None:
     """Session recap via `claude -p` → session note in the project's memory/."""
     if os.environ.get("SKILLMEM_NO_RECAP") == "1":
+        _outcome(STATUS_SKIP, "skip:disabled")   # without reading stdin, as before
         return
     # Leave room for locks, publication and indexing before the 50s watchdog.
     # Manual recaps keep their separately configured model budget.
     run_recap(_read_input(), timeout=35)
 
 
-def _debounced(stamp: Path, session_id: str) -> bool:
+def _debounced(stamp: Path, session_id: str = "") -> bool:
     try:
         age = time.time() - stamp.stat().st_mtime
     except OSError:
@@ -1278,16 +1450,39 @@ def _debounced(stamp: Path, session_id: str) -> bool:
     # file's mtime and time.time() come from different clocks, and the
     # debounce let a second recap through (CI, windows py3.12). Minutes in the
     # future is a clock set back; that stamp must not block recaps forever.
-    if -2 <= age < RECAP_MIN_INTERVAL:
-        _log_line("session-recap", session_id[:8],
-                  f"skip:debounce {int(age)}s < {RECAP_MIN_INTERVAL}s")
-        return True
-    return False
+    return -2 <= age < RECAP_MIN_INTERVAL
+
+
+# Not a recap that chose to wait: one that cannot run here until someone fixes
+# the machine. Named "skip:" for `skillmem recap`'s callers, counted as failed.
+_RECAP_BROKEN = ("skip:no-claude-cli", "skip:unsafe-cli", "skip:memory-dir",
+                 "skip:unreadable")
 
 
 def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     """The recap itself, callable from the hook and from `skillmem recap`.
-    Returns "" when the note and its record were written, else why not."""
+    Returns "" when the note and its record were written, else why not.
+    That answer is the invocation's one line in the hook log."""
+    own = _event_begin("session-recap") if _event is None else None   # `skillmem recap`
+    if own is not None:
+        _event_input(data)
+    try:
+        problem = _recap(data, timeout=timeout)
+    except Exception as exc:
+        if own is not None:
+            _event_end(own, STATUS_FAILED, f"error {type(exc).__name__}")
+            _event_forget(own)
+        raise           # inside a hook the boundary writes the same line
+    _outcome(STATUS_OK if not problem else
+             STATUS_SKIP if problem.startswith("skip:")
+             and not problem.startswith(_RECAP_BROKEN) else STATUS_FAILED, problem)
+    if own is not None:
+        _event_end(own)
+        _event_forget(own)
+    return problem
+
+
+def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     session_id = str(data.get("session_id") or "")
     tp = data.get("transcript_path")
     if not session_id or not tp:
@@ -1302,7 +1497,7 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     force = (is_session_end or bool(data.get("force"))
              or os.environ.get("SKILLMEM_RECAP_FORCE") == "1")
     stamp = _recap_stamp(session_id)
-    if not force and _debounced(stamp, session_id):
+    if not force and _debounced(stamp):
         return "skip:debounce"
 
     try:
@@ -1317,7 +1512,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     try:
         memory_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        _log_line("session-recap", session_id[:8], f"skip:memory-dir {type(exc).__name__}")
         return f"skip:memory-dir {type(exc).__name__}"
 
     # one note per session per day, rewritten by a later recap
@@ -1339,7 +1533,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
-        _log_line("session-recap", session_id[:8], "skip:no-claude-cli")
         return "skip:no-claude-cli"
     # One recap per session at a time: the stamp is checked early and written
     # late, so two Stops could both pass it.
@@ -1350,7 +1543,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     session_lock = _try_lock(stamp.with_suffix(".lock"))
     if session_lock is None and stamp.parent.is_dir():
         if not force:
-            _log_line("session-recap", session_id[:8], "skip:concurrent-same-session")
             return "skip:concurrent-same-session"
         # the final recap waits a little for a Stop recap in flight, then goes
         # anyway: publication is compare-and-swap on the transcript basis
@@ -1360,21 +1552,20 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
             if session_lock is not None:
                 break
         if session_lock is None:
-            _log_line("session-recap", session_id[:8], "note:final-over-lock")
+            _note("final-over-lock")
     # no lock dir: proceed rather than lose the recap
     # the stamp read above was only a fast path: another Stop may have run
     # start to finish since, so it is decided again under the lock
-    if not force and _debounced(stamp, session_id):
+    if not force and _debounced(stamp):
         _release(session_lock)
         return "skip:debounce"
 
     slot = _acquire_recap_slot()
     if slot is None and not force:
-        _log_line("session-recap", session_id[:8], "skip:busy")
         _release(session_lock)
         return "skip:busy"
     if slot is None:     # the final recap is not dropped for a busy slot
-        _log_line("session-recap", session_id[:8], "note:final-runs-without-slot")
+        _note("final-runs-without-slot")
     # the attempt, not the success: a failing model gets no call per turn
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
@@ -1400,32 +1591,30 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
                 proc.returncode,
                 proc.stderr.decode("utf-8", errors="replace")[-500:])
 
-    summary, code = "", -1
+    summary, code, failure = "", -1, ""
     try:
         summary, code, err = _run([*RECAP_SAFETY_FLAGS, *RECAP_HYGIENE_FLAGS])
         # retried only for a flag the CLI did not understand, and only without HYGIENE
         if code != 0 and not summary and _UNKNOWN_FLAG_RE.search(err):
             if any(f and f in err for f in RECAP_SAFETY_FLAGS):
-                _log_line("session-recap", session_id[:8],
-                          "skip:unsafe-cli — safety flags unsupported, no recap")
                 _release(slot)
                 return "skip:unsafe-cli"
             summary, code, _ = _run(RECAP_SAFETY_FLAGS)
             if code == 0:
-                _log_line("session-recap", session_id[:8],
-                          "note:no-persistence-unsupported")
+                _note("no-persistence-unsupported")
     except subprocess.TimeoutExpired:
-        _log_line("session-recap", session_id[:8], f"timeout after {budget}s")
+        failure = f"timeout after {budget}s"
     except Exception as exc:
-        _log_line("session-recap", session_id[:8], f"error {type(exc).__name__}")
+        failure = f"error {type(exc).__name__}"
     finally:
         _release(slot)
         _release(session_lock)    # publish below has its own lock
     # a non-zero exit's text is an error message, not a recap
+    # one failure, named once: a timeout is not also an empty answer
+    if failure:
+        return failure
     if code != 0 or len(summary) < 100:
-        _log_line("session-recap", session_id[:8],
-                  f"empty/failed rc={code} len={len(summary)} transcript={len(payload)}b")
-        return f"model-failed rc={code} len={len(summary)}"
+        return f"model-failed rc={code} len={len(summary)} transcript={len(payload)}b"
 
     desc = next(
         (l.strip() for l in summary.splitlines()
@@ -1458,7 +1647,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
         "---\n\n"
         f"{summary}\n", index)
     if problem:
-        _log_line("session-recap", session_id[:8], problem)
         return problem
-    _log_line("session-recap", session_id[:8], f"wrote {outfile.name} ({len(summary)}b)")
+    _note(f"wrote {outfile.name} ({len(summary)}b)")
     return ""

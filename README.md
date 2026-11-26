@@ -254,7 +254,10 @@ rules you wrote yourself.
 
 All hooks are best-effort: a broken database or missing model never blocks Claude Code. Which is
 also why `skillmem hooks-status` exists — a hook that quietly stopped working looks exactly like
-one with nothing to do, so it prints runs, skips, failures and the last line of each.
+one with nothing to do. Each invocation writes one line to the hook log when it ends, with a
+status (`ok`, `empty`, `skip`, `failed`), a reason and a duration; `hooks-status` counts those
+statuses per hook and says which stretch of the log it counted. A hook killed from outside
+(Claude Code's own hook timeout) leaves no line.
 
 Anything a hook injects that you have not approved travels inside a marked block:
 
