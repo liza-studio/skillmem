@@ -25,6 +25,26 @@
   written. `skillmem recap` reports a timeout as a timeout, not
   as `model-failed rc=-1`.
 
+- **auto-recall leaves Claude Code's own messages alone.** A finished
+  background command and a subagent's report reach `UserPromptSubmit` as a
+  `<task-notification>` block: each was searched like a question from the
+  owner, reset the session's dedup ledger and withdrew the rules
+  `pending-rules` had just offered. The recap's `claude -p` child submits the
+  recap instructions, and got memory recalled into the summariser's context.
+  A prompt that is nothing but task notifications is now skipped before any
+  of that (`skip:service-message` in `hooks.log`), and so is the whole recap
+  prompt inside the recap's child (marked `SKILLMEM_RECAP_CHILD=1`). A prompt with the
+  owner's words before, after or between pasted notifications is the owner's
+  and works as before; so is the recap text pasted into a session.
+  `pending-rules` keeps an unanswered offer through the turn a notification
+  starts: every Stop until the owner speaks shows it again, in full, with
+  anything that turn saved, and "approve" covers what the last Stop
+  displayed (a second Stop in one turn repeats it too). Shapes taken from Claude Code 2.1.318 (`completed` notifications
+  only), which escapes `<` in a subagent's report; the payload has no flag
+  for them, so a message the owner pastes that is only such a block is
+  skipped too, and a CLI that does not escape gets the old behaviour for a
+  report quoting the tags. `verify-gate` still reads these messages.
+
 - **`test_passed` over MCP has to be witnessed.** `mem_reinforce` took it on the
   agent's word. A new PostToolUse hook on Bash, `test-witness`, records when a
   test runner run alone succeeded; without one in the last 10 minutes the call

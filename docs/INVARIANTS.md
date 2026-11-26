@@ -32,12 +32,17 @@ reading the code.
   one caller, the UserPromptSubmit hook, and only for the exact text the Stop
   hook `pending-rules` just showed the person (`systemMessage`, read from the
   database), when their very next message is just "approve" / "одобряю".
+  A task notification Claude Code submits in between is not their message:
+  the offer stands, and the Stop that ends the turn it started displays the
+  whole offer again, rebuilt from the database.
   Claude Code runs hooks, not the agent; the deny rules
   `Bash(*skillmem hook *)` keep the agent from feeding a hook a forged prompt.
   Same strength as the TTY: accident protection, not a wall. The pending list
   lives in the state dir, which an agent with a shell can write; the Stop
   hook rewrites it before every offer, so a forgery has to land after the
-  turn ends and before the owner replies.
+  turn ends and before the owner replies, or in a turn no Stop ends (an
+  interrupted one; since task notifications stopped withdrawing the offer,
+  that includes a turn one of them started while an offer is open).
 - **Write lock**: the SQLite write lock that `storage.tx()` takes with
   `BEGIN IMMEDIATE` (storage.py:124). A nested `tx()` is a SAVEPOINT inside
   the same lock.

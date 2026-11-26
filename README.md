@@ -246,7 +246,7 @@ rules you wrote yourself.
 | SessionStart | `inject` | Compact title-only briefing of your **approved** `user`/`feedback` memories; unapproved ones are reported as a count, not shown |
 | SessionStart | `session-history` | Recaps of the last 3 sessions in this project |
 | UserPromptSubmit | `verify-gate` | "Search before you claim" reminder on time-sensitive prompts (bilingual EN/RU triggers) |
-| UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt |
+| UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt; a prompt that is only Claude Code's own task notifications or subagent reports is skipped, and so is the recap's prompt in the recap's child |
 | PreToolUse | `tool-recall` | Skills/warnings matched against the Bash command or edited file (including notebooks) |
 | PostToolUse | `test-witness` | Records that a test runner, run alone in Bash, succeeded; `mem_reinforce` needs this for `test_passed` |
 | Stop | `session-recap` | Distills the session into a markdown note via `claude -p` — rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s), one note per session per day, and the child runs with no tools |

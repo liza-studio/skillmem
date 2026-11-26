@@ -863,6 +863,14 @@ def pending_rules(ctx: click.Context) -> None:
         conn.commit()
 
     offered = {tuple(x) for x in ledger.get("offered", [])}
+    # Offered and not answered: the owner has not spoken since (their message
+    # takes `pending` away) — a turn a task notification started, or a second
+    # Stop in one turn. The offer stands, and is shown again, from the database,
+    # with anything new: what "approve" covers is what this Stop displayed.
+    # By slug: a rule edited and put back meanwhile is still the one on offer.
+    held = ledger.get("pending")
+    held = {x[0] for x in held if isinstance(x, list) and x and isinstance(x[0], str)
+            } if isinstance(held, list) else set()
     rows = conn.execute(
         "SELECT slug, content_hash FROM memory_items WHERE trusted_at IS NULL "
         "AND deleted_at IS NULL AND lifecycle != 'archived' "
@@ -872,8 +880,8 @@ def pending_rules(ctx: click.Context) -> None:
     blocks: list[str] = []
     too_long: list[str] = []
     for slug, content_hash in rows:
-        if (slug, content_hash) in offered:      # each text is offered once
-            continue
+        if (slug, content_hash) in offered and slug not in held:
+            continue                             # each text is offered once
         offered.add((slug, content_hash))
         item = S.get(conn, slug)
         body = S.load_body(item) if item else ""
@@ -946,6 +954,35 @@ def _owner_approval(ctx: click.Context, session_id: str, prompt: str) -> bool:
 # UserPromptSubmit: auto-recall
 # --------------------------------------------------------------------------- #
 
+# Claude Code submits its own plumbing through UserPromptSubmit, with nothing in
+# the payload to tell it from a person (seen on 2.1.318): a finished background
+# command and a subagent's report each arrive as one of these blocks. The CLI
+# escapes `<` in what the command or the subagent said, so the closing tag
+# inside a block is never theirs.
+_TASK_NOTE_OPEN, _TASK_NOTE_CLOSE = "<task-notification>", "</task-notification>"
+# session-recap sets this for its `claude -p` child, whose hooks inherit it.
+# Not SKILLMEM_NO_RECAP: that one is also the owner's switch for the recap.
+RECAP_CHILD_ENV = "SKILLMEM_RECAP_CHILD"
+
+
+def _service_message(prompt: str) -> bool:
+    """Is this prompt Claude Code's or skillmem's own, not the owner's?
+
+    Only a message that is nothing but task notifications, or the recap's own
+    instructions inside the `claude -p` child that session-recap starts. The
+    owner's words around a pasted report make it the owner's prompt.
+    """
+    text = prompt.strip().replace("\r\n", "\n")
+    if text.startswith(_TASK_NOTE_OPEN):
+        *blocks, tail = text.split(_TASK_NOTE_CLOSE)
+        return not tail and all(b.lstrip().startswith(_TASK_NOTE_OPEN)
+                                and b.count(_TASK_NOTE_OPEN) == 1 for b in blocks)
+    # whole, and in the child only: the same text pasted by the owner into
+    # their own session, or with their words after it, is a request
+    return (os.environ.get(RECAP_CHILD_ENV) == "1"
+            and text.startswith(RECAP_PROMPT.strip()) and text.endswith("\n---"))
+
+
 @hook_group.command("auto-recall")
 @click.pass_context
 def auto_recall(ctx: click.Context) -> None:
@@ -953,6 +990,12 @@ def auto_recall(ctx: click.Context) -> None:
     data = _read_input()
     prompt = str(data.get("prompt") or "")
     session_id = str(data.get("session_id") or "unknown")
+
+    # Not the owner speaking: no search, and the turn's state stays as it is —
+    # the dedup ledger, the offer pending-rules made, where the turn began.
+    if _service_message(prompt):
+        _outcome(STATUS_SKIP, "skip:service-message")
+        return
 
     # A new user-prompt cycle starts → reset the dedup ledger.
     try:
@@ -1585,7 +1628,7 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
             input=(RECAP_PROMPT + payload + "\n---\n").encode("utf-8"),
             capture_output=True, timeout=left,
             # the child's own Stop hook must not recap the recap
-            env={**os.environ, "SKILLMEM_NO_RECAP": "1"},
+            env={**os.environ, "SKILLMEM_NO_RECAP": "1", RECAP_CHILD_ENV: "1"},
         )
         return (proc.stdout.decode("utf-8", errors="replace").strip(),
                 proc.returncode,
