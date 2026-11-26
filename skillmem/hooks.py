@@ -27,6 +27,7 @@ import os
 import re
 import signal
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -51,6 +52,16 @@ _STOPWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# session-recap sets this for its `claude -p` child, whose hooks inherit it.
+# Not SKILLMEM_NO_RECAP: that one is also the owner's switch for the recap.
+RECAP_CHILD_ENV = "SKILLMEM_RECAP_CHILD"
+# Seconds Claude Code gives session-recap per event before it kills the hook:
+# the timeouts in hooks/hooks.json and `init --claude-code` (SessionEnd's is
+# the most Claude Code allows). The hook's own watchdog fires this much
+# earlier, so a recap that ran out of time still leaves its line in the log.
+RECAP_HOOK_LIMIT = {"Stop": 95, "SessionEnd": 60}
+RECAP_WATCHDOG_MARGIN = 5
+
 HOOK_LOG_MAX_BYTES = 2_000_000
 HOOK_LOG_KEEP_LINES = 2000
 HOOK_INPUT_MAX_BYTES = 1_000_000
@@ -70,16 +81,42 @@ class HookCommand(click.Command):
         # state. An optional hook should do nothing in that environment.
         if os.name != "nt" and not os.environ.get("HOME"):
             return None
+        # The recap's summariser is a `claude -p` session too. It is asked to
+        # run no hooks; a CLI that runs them anyway gets memory hooks that do
+        # nothing: no search, no database, no stdin, no line in the hook log.
+        if os.environ.get(RECAP_CHILD_ENV) == "1":
+            return None
         event = _event_begin(self.name or "")
-        limit = 50 if self.name == "session-recap" else 5
+        # the recap learns its event from stdin: until then, the limit that is
+        # safe for either
+        event["limit"] = (min(RECAP_HOOK_LIMIT.values()) - RECAP_WATCHDOG_MARGIN
+                          if self.name == "session-recap" else 5)
         dying = threading.Lock()
+        moving = threading.Lock()   # the limit is read and moved under it
 
         def die(*from_signal: Any) -> None:
+            # A timer or an alarm set for a limit that has since been moved
+            # out (`rearm`) and could no longer be cancelled is not the limit.
+            # The alarm interrupts the main thread, which may be the one
+            # moving the limit: it does not wait for the lock.
+            if not moving.acquire(blocking=not from_signal):
+                return
+            try:
+                limit = event["limit"]
+                if time.monotonic() - event["started"] < limit - 0.5:
+                    return
+                event["expired"] = True     # decided: the limit stays where it is
+            finally:
+                moving.release()
             _watchdog_exit(event, limit, dying, bool(from_signal))
 
-        watchdog = threading.Timer(limit, die)
-        watchdog.daemon = True
-        watchdog.start()
+        def arm(seconds: float) -> threading.Timer:
+            timer = threading.Timer(seconds, die)
+            timer.daemon = True
+            timer.start()
+            return timer
+
+        watchdog = arm(event["limit"])
         # A regex can hold the GIL, preventing even the watchdog thread from
         # running. POSIX timers interrupt that case as well.
         alarm = (hasattr(signal, "setitimer")
@@ -87,6 +124,21 @@ class HookCommand(click.Command):
         if alarm:
             previous_handler = signal.signal(signal.SIGALRM, die)
             previous_timer = signal.setitimer(signal.ITIMER_REAL, watchdog.interval)
+
+        def rearm(limit: int) -> None:
+            """Another limit, counted from the start of the invocation."""
+            nonlocal watchdog
+            with moving:
+                if limit == event["limit"] or event.get("expired"):
+                    return
+                left = max(0.05, limit - (time.monotonic() - event["started"]))
+                watchdog.cancel()
+                event["limit"] = limit
+                watchdog = arm(left)
+                if alarm:
+                    signal.setitimer(signal.ITIMER_REAL, left)
+
+        event["rearm"] = rearm
         try:
             _utf8_stdio()   # every hook and `inject`: the hook group's callback missed inject
             with redirect_stdout(io.StringIO()) as output:
@@ -960,27 +1012,20 @@ def _owner_approval(ctx: click.Context, session_id: str, prompt: str) -> bool:
 # escapes `<` in what the command or the subagent said, so the closing tag
 # inside a block is never theirs.
 _TASK_NOTE_OPEN, _TASK_NOTE_CLOSE = "<task-notification>", "</task-notification>"
-# session-recap sets this for its `claude -p` child, whose hooks inherit it.
-# Not SKILLMEM_NO_RECAP: that one is also the owner's switch for the recap.
-RECAP_CHILD_ENV = "SKILLMEM_RECAP_CHILD"
-
 
 def _service_message(prompt: str) -> bool:
-    """Is this prompt Claude Code's or skillmem's own, not the owner's?
+    """Is this prompt Claude Code's own, not the owner's?
 
-    Only a message that is nothing but task notifications, or the recap's own
-    instructions inside the `claude -p` child that session-recap starts. The
-    owner's words around a pasted report make it the owner's prompt.
+    Only a message that is nothing but task notifications. The owner's words
+    around a pasted report make it the owner's prompt. (The recap's own prompt
+    never gets here: no memory hook runs in the recap's child.)
     """
     text = prompt.strip().replace("\r\n", "\n")
-    if text.startswith(_TASK_NOTE_OPEN):
-        *blocks, tail = text.split(_TASK_NOTE_CLOSE)
-        return not tail and all(b.lstrip().startswith(_TASK_NOTE_OPEN)
-                                and b.count(_TASK_NOTE_OPEN) == 1 for b in blocks)
-    # whole, and in the child only: the same text pasted by the owner into
-    # their own session, or with their words after it, is a request
-    return (os.environ.get(RECAP_CHILD_ENV) == "1"
-            and text.startswith(RECAP_PROMPT.strip()) and text.endswith("\n---"))
+    if not text.startswith(_TASK_NOTE_OPEN):
+        return False
+    *blocks, tail = text.split(_TASK_NOTE_CLOSE)
+    return not tail and all(b.lstrip().startswith(_TASK_NOTE_OPEN)
+                            and b.count(_TASK_NOTE_OPEN) == 1 for b in blocks)
 
 
 @hook_group.command("auto-recall")
@@ -1315,10 +1360,22 @@ RECAP_SAFETY_FLAGS = ["--tools", "", "--strict-mcp-config"]
 # Hygiene, not safety: a persisted transcript leaves a ghost session per call.
 # Worth dropping on an older CLI rather than losing the recap.
 RECAP_HYGIENE_FLAGS = ["--no-session-persistence"]
+# The summariser's session runs no hooks at all: none of memory's (their
+# output would be summarised with the transcript, their runs counted with the
+# owner's) and none of the owner's own. Worth dropping on a CLI without
+# `--settings`: memory hooks still do nothing there (RECAP_CHILD_ENV).
+RECAP_NO_HOOKS_SETTINGS = '{"disableAllHooks": true}\n'
 # SessionEnd hooks get at most 60s in all: the final recap asks for less time
 # and gives less input than Stop's.
-RECAP_TIMEOUT_FINAL = min(RECAP_TIMEOUT, 45)
+RECAP_TIMEOUT_FINAL = _env_int("SKILLMEM_RECAP_TIMEOUT_FINAL", min(RECAP_TIMEOUT, 45), 5, 600)
 RECAP_MAX_TRANSCRIPT_FINAL = 20_480
+# Inside a hook the model's answer has to leave time for what follows it, or
+# the watchdog ends a recap whose answer had arrived: the wait for the note's
+# lock (up to 5s), the write, and the index, which waits for a busy database
+# no longer than what is left (_index_note). So the two budgets above act up
+# to 75s from the start of a Stop hook and 40s from the start of a SessionEnd
+# one (RECAP_HOOK_LIMIT less the watchdog's margin less this).
+RECAP_RESERVE = 15
 
 
 def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
@@ -1366,6 +1423,26 @@ def _try_lock(path: Path) -> Any:
 def _release(lock: Any) -> None:
     if lock is not None:
         lock.close()
+
+
+def _no_hooks_flags() -> list[str]:
+    """``--settings <file>`` for the summariser. A file, not the JSON itself:
+    quotes in an argument do not survive `claude.cmd` on Windows. The file is
+    written again whenever it is not exactly these settings."""
+    path = _state_dir() / "recap-child-settings.json"
+    try:
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            current = None
+        if current != RECAP_NO_HOOKS_SETTINGS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+            tmp.write_text(RECAP_NO_HOOKS_SETTINGS, encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        return []
+    return ["--settings", str(path)]
 
 
 def _acquire_recap_slot() -> Any:
@@ -1430,10 +1507,140 @@ def _publish_note(outfile: Path, basis: int, text: str,
             try:
                 index(outfile)
             except Exception as exc:
-                return f"index-failed {type(exc).__name__}"
+                # the type, SQLite's name for the error and the step: never
+                # the message, which can quote the note (INV-10)
+                return " ".join(filter(None, (
+                    "index-failed", type(exc).__name__,
+                    str(getattr(exc, "sqlite_errorname", "") or ""),
+                    str(getattr(exc, "recap_phase", "") or ""))))
     finally:
         _release(lock)
     return ""
+
+
+def _index_note(path: Path, *, patience_ms: int | None = None) -> None:
+    """The note's record in the database. A failure carries the step that
+    refused (``recap_phase``): the log line says it (see _publish_note)."""
+    from . import storage as _S
+    from .migrate import import_file
+
+    def patience(conn: Any) -> None:
+        # Inside a hook a busy database is waited for only as long as the
+        # watchdog leaves, asked again before each step: the line then says
+        # what refused, not "watchdog".
+        ms = patience_ms
+        if _event is not None and "limit" in _event:
+            left = _event["limit"] - (time.monotonic() - _event["started"]) - 2
+            ms = max(0, int(left * 1000)) if ms is None else min(ms, max(0, int(left * 1000)))
+        if ms is not None and ms < int(conn.execute("PRAGMA busy_timeout").fetchone()[0]):
+            conn.execute(f"PRAGMA busy_timeout = {ms}")
+
+    phase = "connect"
+    try:
+        conn = _S.connect(_S.default_db_path())
+        try:
+            phase = "schema"
+            patience(conn)
+            _S.init_schema(conn)
+            phase = "import"
+            patience(conn)
+            import_file(conn, path)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        try:
+            exc.recap_phase = f"phase={phase}"     # type: ignore[attr-defined]
+        except Exception:
+            pass
+        raise
+
+
+# A marker whose note is not there yet belongs to a recap about to write it.
+_UNINDEXED_GRACE = 600
+
+
+def _unindexed_marker(session_id: str, note: Path) -> Path:
+    """Exists from before a note is written until its index write succeeds: a
+    refused write, a watchdog or a kill in between leaves it for a later run."""
+    return (_state_dir() / "recap-unindexed"
+            / f"{_safe_session(session_id)}--{_safe_session(note.stem)}.path")
+
+
+def _mark_unindexed(session_id: str, note: Path) -> bool:
+    marker = _unindexed_marker(session_id, note)
+    tmp = marker.with_name(f"{marker.name}.tmp-{os.getpid()}")
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(str(note), encoding="utf-8")
+        os.replace(tmp, marker)        # whole or not at all
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _index_tracked(session_id: str, note: Path) -> None:
+    _index_note(note)
+    try:
+        _unindexed_marker(session_id, note).unlink()
+    except OSError:
+        pass
+
+
+def _index_left_behind(session_id: str | None, *, limit: int) -> None:
+    """Index notes whose index write did not finish: this session's, or with
+    None anyone's. No model call. It stops at the first refusal (the database
+    is still not taking writes) and does not wait long for a busy one."""
+    pattern = f"{_safe_session(session_id)}--*.path" if session_id else "*.path"
+
+    def age(marker: Path) -> tuple[float, str]:
+        try:
+            return marker.stat().st_mtime, marker.name
+        except OSError:
+            return 0.0, marker.name
+
+    def later(marker: Path) -> None:
+        """To the back of the queue: the same few must not be the only ones tried."""
+        try:
+            os.utime(marker)
+        except OSError:
+            pass
+
+    try:        # oldest first
+        markers = sorted(_matching_files(_state_dir() / "recap-unindexed", pattern),
+                         key=age)[:limit]
+    except OSError:
+        return              # the usual case: no such directory
+    for marker in markers:
+        try:
+            note = Path(marker.read_text(encoding="utf-8").strip())
+            ours = note.name.startswith("session-") and note.suffix == ".md"
+            if ours and not note.is_file():
+                if time.time() - marker.stat().st_mtime < _UNINDEXED_GRACE:
+                    continue    # a recap in flight has not written it yet
+                ours = False    # never written, or the owner removed it
+        except (OSError, ValueError):
+            continue
+        lock = _try_lock(note.with_name(note.name + ".publock")) if ours else None
+        if ours and lock is None:
+            later(marker)
+            continue        # being published right now: that run indexes it
+        try:
+            if ours:
+                _index_note(note, patience_ms=1000)
+                _note(f"indexed-late {note.name}")
+            marker.unlink()
+        except sqlite3.Error:
+            return          # the database: the next note would fare no better
+        except Exception:
+            later(marker)   # this note (a file the importer refuses): the others still go
+            continue
+        finally:
+            _release(lock)
 
 
 _SYNTHETIC_TURN_PREFIXES = ("<task-notification>", "<local-command", "<command-",
@@ -1479,9 +1686,15 @@ def session_recap() -> None:
     if os.environ.get("SKILLMEM_NO_RECAP") == "1":
         _outcome(STATUS_SKIP, "skip:disabled")   # without reading stdin, as before
         return
-    # Leave room for locks, publication and indexing before the 50s watchdog.
+    data = _read_input()
+    # Stop and SessionEnd are given different time by Claude Code. An event
+    # with another name, or none, is held to Stop's.
+    final = str(data.get("hook_event_name") or "") == "SessionEnd"
+    limit = RECAP_HOOK_LIMIT["SessionEnd" if final else "Stop"] - RECAP_WATCHDOG_MARGIN
+    if _event is not None and "rearm" in _event:
+        _event["rearm"](limit)
     # Manual recaps keep their separately configured model budget.
-    run_recap(_read_input(), timeout=35)
+    run_recap(data, answer_by=limit - RECAP_RESERVE)
 
 
 def _debounced(stamp: Path, session_id: str = "") -> bool:
@@ -1502,15 +1715,17 @@ _RECAP_BROKEN = ("skip:no-claude-cli", "skip:unsafe-cli", "skip:memory-dir",
                  "skip:unreadable")
 
 
-def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
+def run_recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     """The recap itself, callable from the hook and from `skillmem recap`.
     Returns "" when the note and its record were written, else why not.
-    That answer is the invocation's one line in the hook log."""
+    That answer is the invocation's one line in the hook log.
+    ``answer_by``: seconds from the start of the invocation by which the
+    model's answer is needed, whatever the configured budget (the hook's)."""
     own = _event_begin("session-recap") if _event is None else None   # `skillmem recap`
     if own is not None:
         _event_input(data)
     try:
-        problem = _recap(data, timeout=timeout)
+        problem = _recap(data, answer_by=answer_by)
     except Exception as exc:
         if own is not None:
             _event_end(own, STATUS_FAILED, f"error {type(exc).__name__}")
@@ -1525,7 +1740,7 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     return problem
 
 
-def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
+def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     session_id = str(data.get("session_id") or "")
     tp = data.get("transcript_path")
     if not session_id or not tp:
@@ -1533,6 +1748,10 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     transcript = Path(str(tp)).expanduser()
     if not transcript.is_file():
         return "skip:no-transcript"
+
+    # A note an earlier recap wrote and could not index goes in first, whatever
+    # becomes of this recap: debounced, refused by the model, or after midnight.
+    _index_left_behind(session_id, limit=3)
 
     # The rate limit is checked before the transcript is read. SessionEnd, the
     # session's last word, and a recap asked for by hand are never limited.
@@ -1617,12 +1836,22 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
         pass
 
     budget = RECAP_TIMEOUT_FINAL if is_session_end else RECAP_TIMEOUT
-    if timeout is not None:
-        budget = min(budget, timeout)
-    deadline = time.time() + budget
+    if answer_by is not None and _event is not None:
+        # what the waits above took comes out of the model's time, not out of
+        # the time kept for publishing its answer
+        spent = time.monotonic() - _event["started"]
+        budget = min(budget, int(answer_by - spent))
+        if budget < 5:      # no call that could not be waited for
+            _release(slot)
+            _release(session_lock)
+            return "timeout before the model call"
+    deadline = time.monotonic() + budget
 
     def _run(flags: list[str]) -> tuple[str, int, str]:
-        left = max(5, int(deadline - time.time()))
+        # one deadline for the call and its retries
+        left = deadline - time.monotonic()
+        if left < 3:        # a retry with no time to answer in is not started
+            raise subprocess.TimeoutExpired(claude_bin, budget)
         proc = subprocess.run(
             [claude_bin, "-p", "--model", RECAP_MODEL, *flags],
             input=(RECAP_PROMPT + payload + "\n---\n").encode("utf-8"),
@@ -1635,16 +1864,33 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
                 proc.stderr.decode("utf-8", errors="replace")[-500:])
 
     summary, code, failure = "", -1, ""
+    # worth dropping on a CLI that does not know them, one retry each
+    optional = {"no-hooks-unsupported": _no_hooks_flags(),
+                "no-persistence-unsupported": RECAP_HYGIENE_FLAGS}
+    dropped: list[str] = []
+    gone: list[str] = []      # the flags themselves, as an error would name them
+    if not optional["no-hooks-unsupported"]:      # nowhere to put the settings file
+        del optional["no-hooks-unsupported"]
+        dropped.append("no-hooks-settings-unwritable")
     try:
-        summary, code, err = _run([*RECAP_SAFETY_FLAGS, *RECAP_HYGIENE_FLAGS])
-        # retried only for a flag the CLI did not understand, and only without HYGIENE
-        if code != 0 and not summary and _UNKNOWN_FLAG_RE.search(err):
+        while True:
+            summary, code, err = _run(
+                [*RECAP_SAFETY_FLAGS, *(f for flags in optional.values() for f in flags)])
+            # retried only for a flag the CLI did not understand, and never
+            # without the SAFETY flags
+            if code == 0 or summary or not _UNKNOWN_FLAG_RE.search(err):
+                break
             if any(f and f in err for f in RECAP_SAFETY_FLAGS):
                 _release(slot)
                 return "skip:unsafe-cli"
-            summary, code, _ = _run(RECAP_SAFETY_FLAGS)
-            if code == 0:
-                _note("no-persistence-unsupported")
+            # nothing left to drop, or it names a flag it was not given
+            if not optional or any(flag in err for flag in gone):
+                break
+            # the one it named; all of them when it named none
+            unknown = [n for n, flags in optional.items() if flags[0] in err] or list(optional)
+            for name in unknown:
+                gone.append(optional.pop(name)[0])
+            dropped += unknown
     except subprocess.TimeoutExpired:
         failure = f"timeout after {budget}s"
     except Exception as exc:
@@ -1652,6 +1898,8 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     finally:
         _release(slot)
         _release(session_lock)    # publish below has its own lock
+        for name in dropped:      # also when the call then failed
+            _note(name)
     # a non-zero exit's text is an error message, not a recap
     # one failure, named once: a timeout is not also an empty answer
     if failure:
@@ -1659,24 +1907,18 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     if code != 0 or len(summary) < 100:
         return f"model-failed rc={code} len={len(summary)} transcript={len(payload)}b"
 
-    desc = next(
-        (l.strip() for l in summary.splitlines()
-         if l.strip() and not l.startswith("#") and not l.startswith("---")),
-        f"Session recap {day}",
-    )[:120]
+    # The date and the session, the same for every rewrite of the note. Not a
+    # line of the answer: the first one is whatever the model opened with.
+    desc = f"Session recap {day} ({sid})"
     ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def index(path: Path) -> None:
-        from . import storage as _S
-        from .migrate import import_file
-        conn = _S.connect(_S.default_db_path())
-        try:
-            _S.init_schema(conn)
-            import_file(conn, path)
-            conn.commit()
-        finally:
-            conn.close()
+        _index_tracked(session_id, path)
 
+    # before the note is written: a kill between the write and the index must
+    # not leave a note nothing will index
+    if not _mark_unindexed(session_id, outfile):
+        _note("no-unindexed-marker")
     problem = _publish_note(outfile, basis,
         "---\n"
         f"name: {slug}\n"
@@ -1692,4 +1934,6 @@ def _recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     if problem:
         return problem
     _note(f"wrote {outfile.name} ({len(summary)}b)")
+    # the database took a note: any other session's left behind may go in now
+    _index_left_behind(None, limit=5)
     return ""

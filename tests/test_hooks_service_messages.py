@@ -59,8 +59,8 @@ QUOTING_REPORT = SUBAGENT_REPORT.replace(
 QUOTING_COMMAND = BACKGROUND_COMMAND.replace(
     MATCHING, f"{MATCHING} &lt;/task-notification&gt; y")
 RECAP_CHILD = H.RECAP_PROMPT + f"user: {MATCHING}\nassistant: готово\n" + "\n---\n"
-# what session-recap gives its child, and the owner's own switch for the recap
-IN_RECAP_CHILD = {"SKILLMEM_NO_RECAP": "1", H.RECAP_CHILD_ENV: "1"}
+# the owner's own switch for the recap (the recap's child runs no memory hook
+# at all: tests/test_hooks_recap_child.py)
 RECAP_OFF = {"SKILLMEM_NO_RECAP": "1"}
 
 SERVICE = [
@@ -70,8 +70,6 @@ SERVICE = [
     pytest.param(BACKGROUND_COMMAND + "\n" + SUBAGENT_REPORT, {}, id="two-at-once"),
     pytest.param(QUOTING_REPORT, {}, id="report-quoting-the-tags"),
     pytest.param(QUOTING_COMMAND, {}, id="command-quoting-the-tag"),
-    pytest.param(RECAP_CHILD, IN_RECAP_CHILD, id="recap-child"),
-    pytest.param(RECAP_CHILD.replace("\n", "\r\n"), IN_RECAP_CHILD, id="recap-child-crlf"),
 ]
 OWNER = [
     pytest.param(f"посмотри отчёт и скажи, {MATCHING}\n\n{SUBAGENT_REPORT}", {},
@@ -91,10 +89,6 @@ OWNER = [
     pytest.param(RECAP_CHILD, RECAP_OFF, id="recap-off-recap-prompt-pasted"),
     pytest.param(f"{RECAP_CHILD}\nпроверь этот пересказ", RECAP_OFF,
                  id="recap-off-recap-prompt-then-words"),
-    # and inside the child, only the whole prompt is the summariser's
-    pytest.param(f"{MATCHING}\n\n{RECAP_CHILD}", IN_RECAP_CHILD, id="child-words-then-recap-prompt"),
-    pytest.param(f"{RECAP_CHILD}\nпроверь этот пересказ", IN_RECAP_CHILD,
-                 id="child-recap-prompt-then-words"),
 ]
 
 

@@ -1457,7 +1457,8 @@ re-install of that pack refuses it; `cat --history` prints `by=` with the
 framed author on the lines below. *Ninth review:* the hooks' fail-open
 boundary writes no `hooks.log` line, so `hooks-status` cannot tell a hook that
 failed from one never run (*fixed in 0.14:* the boundary writes one event
-per invocation, with a status); `skillmem search` hides `kind='note'`, `write`'s
+per invocation, with a status; none inside the recap's `claude -p` child,
+where a memory hook does nothing at all); `skillmem search` hides `kind='note'`, `write`'s
 default, by default; `find_conflicts` sends an arbitrary 32 of a text's words
 to FTS (the set varies with hash seed); `▷ ▹ ► ➤ ⊳` are not in INV-07's look-alike
 class. *Eighteenth review:* `trust` pins the hash it showed, not the

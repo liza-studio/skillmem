@@ -17,7 +17,7 @@ from . import storage as S
 from .export import export_all
 from .migrate import discover_claude_memory_dirs, import_dirs
 from .vault import import_vault
-from .hooks import HookCommand, renders_as_nothing
+from .hooks import RECAP_HOOK_LIMIT, HookCommand, renders_as_nothing
 
 
 def _write_secret(path: Path, text: str) -> None:
@@ -1544,11 +1544,13 @@ def init(
                 # `mem_reinforce evidence=test_passed` counts only after this saw a pass
                 _hook("PostToolUse", ["hook", "test-witness"], matcher="Bash"),
                 # recap invokes `claude -p` — the timeout must cover the LLM call
-                _hook("Stop", ["hook", "session-recap"], timeout=95),
+                _hook("Stop", ["hook", "session-recap"],
+                      timeout=RECAP_HOOK_LIMIT["Stop"]),
                 # shows the owner new unapproved rules; "одобряю" approves them
                 _hook("Stop", ["hook", "pending-rules"], timeout=30),
                 # once, not rate-limited; Claude Code caps SessionEnd at 60s
-                _hook("SessionEnd", ["hook", "session-recap"], timeout=60),
+                _hook("SessionEnd", ["hook", "session-recap"],
+                      timeout=RECAP_HOOK_LIMIT["SessionEnd"]),
             ]
         report["hooks"] = hook_reports
 

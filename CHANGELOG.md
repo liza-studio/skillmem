@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- **Session recap: time that fits each event, a child with no hooks, a stable
+  title.** The hook cut the model's time to 35 s whatever
+  `SKILLMEM_RECAP_TIMEOUT` said, and one 50 s watchdog covered both `Stop`
+  (which Claude Code gives 95 s) and `SessionEnd` (60 s). Eight calls with the
+  hook's own flags and model on one machine took 34-55 s for Stop's 50 KB of
+  transcript and 22-30 s for SessionEnd's 20 KB, so about half the Stop
+  recaps there would have timed out. Now each event has its own budget:
+  `SKILLMEM_RECAP_TIMEOUT` (default 85) for Stop and the new
+  `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45) for SessionEnd, each acting up
+  to what the hook can afford: the answer is needed 75 s after a Stop hook
+  starts and 40 s after a SessionEnd one, which leaves 15 s for the note's
+  lock, the write and the index before the hook's watchdog (90 s and 55 s),
+  5 s before Claude Code's own limit. So inside the hook a value above 75
+  (Stop) or 40 (SessionEnd) changes nothing, the defaults included, and the
+  two limits are not configurable: they are the timeouts `init` and the
+  plugin install, and a `settings.json` with other timeouts is not read.
+  Time the hook spent waiting for a lock comes out of the model's share, a
+  retry gets what is left of the same deadline (none with under 3 s left),
+  and with under 5 s left at the start the model is not called
+  (`timeout before the model call`). The index waits for
+  a busy database only as long as the watchdog leaves. `skillmem recap` by
+  hand is not held to any of this.
+  The summariser's `claude -p` is started with `disableAllHooks` (checked on
+  Claude Code 2.1.318: four hook events without it, none with it), next to
+  the flags that take its tools and MCP servers away; a CLI without
+  `--settings` gets the recap without that flag (`no-hooks-unsupported` in
+  the event). Either way no skillmem hook does anything in that child any
+  more (no recall, no database, no line in `hooks.log`), so its runs are not
+  counted with the owner's. The note's title is `Session recap <date>
+  (<session>)`, the same for every rewrite; it used to be the first line of
+  the model's answer, whatever that was. A refused index write now names the
+  step and SQLite's error, not just the exception:
+  `index-failed DatabaseError SQLITE_CORRUPT_VTAB phase=import`. The note
+  stays on disk with a marker in the state directory (`recap-unindexed/`,
+  put there before the note is written, so a hook killed between the write
+  and the index leaves it too), and it is indexed, without a model call, by the session's next
+  `session-recap` run of any outcome (a rate-limited Stop included) or after
+  any session's next successful recap; until one of those, `skillmem migrate`
+  does it by hand. An unknown optional flag is dropped alone, so a CLI
+  without `--no-session-persistence` still runs without hooks.
+
 - **`hooks-status` counts by status, not by words in a line.** It called a
   hook failed when its log line contained `timeout`, `failed` or `error`, so a
   recalled slug such as `skill-retry-on-timeout` was a failure; a recap timeout

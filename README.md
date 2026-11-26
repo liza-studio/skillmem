@@ -246,11 +246,11 @@ rules you wrote yourself.
 | SessionStart | `inject` | Compact title-only briefing of your **approved** `user`/`feedback` memories; unapproved ones are reported as a count, not shown |
 | SessionStart | `session-history` | Recaps of the last 3 sessions in this project |
 | UserPromptSubmit | `verify-gate` | "Search before you claim" reminder on time-sensitive prompts (bilingual EN/RU triggers) |
-| UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt; a prompt that is only Claude Code's own task notifications or subagent reports is skipped, and so is the recap's prompt in the recap's child |
+| UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt; a prompt that is only Claude Code's own task notifications or subagent reports is skipped |
 | PreToolUse | `tool-recall` | Skills/warnings matched against the Bash command or edited file (including notebooks) |
 | PostToolUse | `test-witness` | Records that a test runner, run alone in Bash, succeeded; `mem_reinforce` needs this for `test_passed` |
-| Stop | `session-recap` | Distills the session into a markdown note via `claude -p` — rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s), one note per session per day, and the child runs with no tools |
-| SessionEnd | `session-recap` | The session's last word, not rate-limited, so the closing turns still reach memory |
+| Stop | `session-recap` | Distills the session into a markdown note via `claude -p` — rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s), one note per session per day, titled with the date and the session. The child runs with no tools, no MCP servers and no hooks. The model gets `SKILLMEM_RECAP_TIMEOUT` seconds (default 85), in the hook at most 75 from its start: Claude Code ends the hook at 95 |
+| SessionEnd | `session-recap` | The session's last word, not rate-limited, so the closing turns still reach memory. Its own budget: `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45, or `SKILLMEM_RECAP_TIMEOUT` if that is lower), in the hook at most 40 from its start: Claude Code ends this hook at 60 |
 
 All hooks are best-effort: a broken database or missing model never blocks Claude Code. Which is
 also why `skillmem hooks-status` exists — a hook that quietly stopped working looks exactly like
