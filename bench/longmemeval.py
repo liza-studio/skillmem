@@ -1,14 +1,19 @@
 """LongMemEval retrieval benchmark harness for skillmem.
 
 The "oracle" subset (~15 MB) ships only the supporting sessions for each
-question, so we measure pure retrieval: can FTS5+Snowball-stemmed BM25 surface
-the right turn for the right question? No model in the loop — this isolates
-the memory layer's behaviour.
+question, so we measure pure retrieval: can the search (FTS5+Snowball-stemmed
+BM25, fused with vector similarity when the embedding model is installed)
+surface the right turn for the right question? No LLM in the loop — this
+isolates the memory layer's behaviour.
 
 Metrics:
     hit@K   — at least one ``has_answer=True`` turn appears in the top-K
     mrr     — mean reciprocal rank of the first supporting turn
-Reported overall and broken down by question_type.
+Reported overall and broken down by question_type. The report also says
+what the stored turns of the evaluated questions allowed (``retrieval``:
+hybrid when every turn got an embedding, bm25 when none did, mixed otherwise,
+none when no question was evaluated) and what its time covers:
+every sampled question, storing its sessions included.
 
 Every turn is stored with the date its session carries in the dataset
 (``haystack_dates``, plus one second per turn so turns keep their order).
@@ -29,6 +34,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from skillmem import embed
 from skillmem import storage as S
 
 
@@ -101,6 +107,7 @@ def run(dataset: Path, *, sample: int | None, k: int, dates: bool = True) -> dic
     overall: list[tuple[int, float]] = []
     per_question: dict[str, list] = {}
     skipped = 0
+    stored = embedded = 0     # turns of evaluated questions, and those with an embedding
     durations: list[float] = []
 
     for rec in records:
@@ -111,6 +118,11 @@ def run(dataset: Path, *, sample: int | None, k: int, dates: bool = True) -> dic
             t0 = time.perf_counter()
             hit, rr = _evaluate_one(conn, rec, k, dates=dates)
             durations.append(time.perf_counter() - t0)
+            if hit >= 0:      # a skipped question is stored but never searched
+                n, with_vec = conn.execute(
+                    "SELECT COUNT(*), COUNT(embedding) FROM memory_items").fetchone()
+                stored += n
+                embedded += with_vec
             conn.close()
         if hit < 0:
             skipped += 1
@@ -118,6 +130,12 @@ def run(dataset: Path, *, sample: int | None, k: int, dates: bool = True) -> dic
         per_question[rec["question_id"]] = [hit, round(rr, 4)]
         by_type[rec.get("question_type", "?")].append((hit, rr))
         overall.append((hit, rr))
+
+    # A turn without an embedding is found by BM25 alone, and search falls
+    # back to BM25 when the model does not load: the label is what the stored
+    # turns allowed, not what was asked for.
+    retrieval = ("none" if not stored else "bm25" if not embedded else
+                 "hybrid" if embedded == stored else "mixed")
 
     def _report(rows: list[tuple[int, float]]) -> dict:
         if not rows:
@@ -135,7 +153,13 @@ def run(dataset: Path, *, sample: int | None, k: int, dates: bool = True) -> dic
         "sampled": len(records),
         "evaluated": len(overall),
         "skipped_no_support": skipped,
+        "retrieval": retrieval,
+        "embedding_model": embed.MODEL_NAME if embedded else None,
+        "turns_stored": stored,
+        "turns_embedded": embedded,
         "median_seconds_per_query": round(statistics.median(durations) or 0, 4),
+        "seconds_cover": ("every sampled question, skipped ones included: storing its "
+                          "sessions, and one search unless it was skipped"),
         "overall": _report(overall),
         "by_question_type": {qt: _report(rows) for qt, rows in sorted(by_type.items())},
         "per_question": per_question,

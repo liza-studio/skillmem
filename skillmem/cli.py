@@ -526,6 +526,10 @@ def trust_cmd(ctx: click.Context, slug: str, untrust: bool) -> None:
 def recap_cmd(transcript: Path | None, force: bool) -> None:
     """Write a session recap now — by default for this project's newest transcript.
 
+    Sends the tail of the transcript's user and assistant text to a model
+    through `claude -p`, whatever SKILLMEM_NO_RECAP says (that is the hook's
+    switch).
+
     The Stop hook is rate-limited, so the closing minutes of a session may not be
     in memory yet. This is how you save them without waiting.
     """
@@ -1469,8 +1473,10 @@ def _patch_settings_deny(settings_json: Path, rule: str) -> dict[str, Any]:
               help="Override path to skillmem-mcp (default: auto-detect)")
 @click.option("--hooks", "hooks_mode",
               type=click.Choice(["full", "minimal", "none"]), default="full",
-              help="full: recall/recap/guard hooks + trust deny rule; "
-                   "minimal: deny rule only; none: nothing")
+              help="full: recall/recap/guard hooks + trust deny rule (the recap hook "
+                   "sends the tail of a session's text to a model via `claude -p`); "
+                   "minimal: deny rule only; none: nothing. Hooks an earlier run "
+                   "installed are not removed.")
 @click.pass_context
 def init(
     ctx: click.Context,
@@ -2051,10 +2057,18 @@ def upgrade(check_only: bool, repo: str | None, token_opt: str | None,
 
 
 @main.command()
-@click.option("--strict", is_flag=True, help="Exit non-zero on any chain break.")
+@click.option("--strict", is_flag=True,
+              help="Exit non-zero on any chain break or body mismatch.")
 @click.pass_context
 def verify(ctx: click.Context, strict: bool) -> None:
-    """Verify the SHA256 hash-chain over memory_history (tamper-evidence)."""
+    """Check that the history rows still in the database chain, and that body files match.
+
+    Reports a history row that was edited or removed from the start or the
+    middle, and a body file that no longer matches its recorded hash. Does
+    not notice the newest rows cut off the end, the whole history deleted, or
+    a chain rewritten with recomputed hashes: nothing outside the database is
+    compared against.
+    """
     conn = _conn(ctx.obj["db_path"])
     checked, breaks = S.verify_history(conn)
     click.echo(f"checked {checked} history rows")
@@ -2067,7 +2081,7 @@ def verify(ctx: click.Context, strict: bool) -> None:
         click.echo("  (the stored excerpt is served instead; review and re-approve)",
                    err=True)
     if not breaks and not bad_bodies:
-        click.echo("OK: chain intact, bodies match")
+        click.echo("OK: the history rows present chain, body files match")
         return
     if not breaks:
         if strict:

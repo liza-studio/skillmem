@@ -16,11 +16,11 @@ Strength has to be earned — saying a skill helped is not evidence, a passing t
 
 skillmem gives Claude Code and the Codex CLI a local, persistent skill & memory layer. After every non-trivial task the agent can record *how it was done* as a skill; before the next task it recalls the relevant ones; skills that keep proving useful get stronger, and skills nobody uses fade away — the way human memory works.
 
-- **$0 per write and per read** — no LLM calls, no cloud, no API keys. Plain SQLite on your disk.
-- **Bilingual hybrid search, fully local** — FTS5 BM25 + Snowball stemming (EN/RU) matches inflected forms within a language; the multilingual ONNX embedder is what lets a Russian query find an English skill, so install the `semantic` extra if you work across both. All on CPU, offline.
-- **Ebbinghaus strength model, earned not claimed** — strength rises only on evidence from outside the agent's own judgement, falls after a failure, and fades on a schedule when unused; dead skills are swept to a backed-up archive (never deleted). Rules that are rare by nature can be pinned out of decay.
+- **$0 per write and per read** — storing and searching make no LLM calls, use no cloud and need no API keys: plain SQLite on your disk. The session recap is the exception. The `session-recap` hook (on by default with `init --claude-code` and the plugin) and the `skillmem recap` command pipe the tail of the session's text to `claude -p`: that text leaves the machine for whatever model service your `claude` CLI is configured for, and the call is paid for like any other it makes. With the default settings the hook does this at most once per 10 minutes per session, as long as it can write its state file, and once more when the session ends. `SKILLMEM_NO_RECAP=1` turns the hook off (not the command); what is sent is in [Hooks](#hooks).
+- **Bilingual hybrid search, fully local** — FTS5 BM25 + Snowball stemming (EN/RU) matches inflected forms within a language; the multilingual ONNX embedder is what lets a Russian query find an English skill, so install the `semantic` extra if you work across both. All on CPU, and offline once `skillmem doctor` has downloaded the model (~220 MB, one time).
+- **Ebbinghaus strength model, earned not claimed** — over MCP an agent's own word never raises strength, only a test run the harness saw pass does (the CLI, the HTTP API and the library take the caller's word: see [How it differs](#how-it-differs)). Strength falls after a failure, and fades on a schedule when unused; dead skills are swept to a backed-up archive (never deleted). Rules that are rare by nature can be pinned out of decay.
 - **Provenance, and trust the owner grants** — every memory records where it came from (`owner` / `agent` / `imported` / `derived`), and only the owner approves one as a rule (`skillmem trust <slug>`). Anything unapproved — an imported pack, a summary of a transcript that quoted a web page, a rule an agent was talked into saving — is injected inside a marked block that says it is data, not instructions. An agent cannot change a memory the owner wrote or approved: it writes a proposal under a new slug.
-- **Tamper-evident history** — every edit is appended to a SHA256 hash-chain; `skillmem verify` detects any after-the-fact tampering.
+- **History you can check** — a change of a record's text, its deletion and a lifecycle move each append the replaced version to a SHA256 hash-chain, and `skillmem verify` checks that the history rows still in the database link up. It reports a row that was edited or removed from the start or the middle. It does not notice the newest rows cut off the end, rows forged onto the end, a chain rewritten with recomputed hashes, or a record's current text changed in place: see [What `verify` checks](#what-verify-checks).
 - **Deep Claude Code integration** — hooks on six events + 9 MCP tools installed with one command.
 - **One memory, several agents** — Claude Code and Codex share a single database, and every
   record carries the agent that wrote it, taken from the MCP handshake, so authorship stays
@@ -66,20 +66,26 @@ a hosted tier. skillmem is narrower on purpose and different on four axes:
 | **What it forgets** | actively: unused skills decay on an Ebbinghaus schedule and are archived; rare-but-critical rules are pinned out of it |
 | **Where strength comes from** | an agent saying "that helped" moves recency, never strength. Over MCP, `test_passed` raises strength only if the `test-witness` hook saw a test runner, run alone, succeed in the same session in the last 10 minutes and not before the skill was last changed (text or metadata, to the second). A run the harness gave no session id (Claude Code always gives one) backs any session on that database. The MCP server learns its session from `CLAUDE_CODE_SESSION_ID` at start (checked on Claude Code 2.1.318 in `-p` mode); where the variable is missing or goes stale (`/clear` and `/resume` inside a running session were not checked), `test_passed` raises nothing and the warning says the run was another session's. One run confirms one skill, once: its id is spent in the transaction that moves the strength, so a repeated or parallel call adds nothing. `diff_accepted` and `user_confirmed` cannot be checked over MCP and are recorded there as `self_report`. Whatever is not backed is recorded as `self_report`, strength unchanged, and the response says why. A witnessed run proves a test passed, not that this skill helped, and an agent with a shell can fake one. The CLI (`skillmem reinforce`), the HTTP API (`POST /reinforce/{slug}`) and the library (`storage.reinforce` without `runs=`) are not checked: they take all three kinds on the caller's word and count every call, so behind HTTP strength is as honest as its clients |
 | **Who is trusted** | you. Provenance is recorded, approval is yours to give, and unapproved memory arrives framed as data |
-| **Where it runs** | your disk. SQLite + FTS5 + a local ONNX embedding model. No API key, no cloud, no Docker, no graph database |
+| **Where it runs** | your disk. SQLite + FTS5 + a local ONNX embedding model. No API key, no cloud, no Docker, no graph database. The session recap is the one part where skillmem itself sends your text to a model: a tail of the session's text, through your `claude` CLI ([Hooks](#hooks)) |
 | **How it reaches the agent** | hooks on six events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, SessionEnd) — recall happens whether or not the agent thinks to ask, plus 9 MCP tools when it does |
 
-Retrieval quality is measured, not asserted: **hit@5 0.871 / MRR 0.622** on the full LongMemEval
-oracle set, hybrid retrieval, k=5, CPU only, reproducible from this repo — see
-[Benchmarks](#benchmarks) for the per-type table and the reporting rules we hold ourselves to.
+Retrieval on LongMemEval: **hit@5 0.871 / MRR 0.622** over 479 questions of the oracle set,
+published as hybrid retrieval, k=5, CPU only. The table was published with 0.9.0 and has not
+been updated since; no run on the current code is recorded. [Benchmarks](#benchmarks) has the
+per-type table and what the number does and does not cover.
 
-Does a new session actually remember the last one? Measured on a real database, agent-level
-(see [Benchmarks](#does-the-agent-remember)):
+Does a new session remember the last one? A small agent-level test by the author, published
+with 0.13.0 (conditions in [Benchmarks](#does-the-agent-remember)):
 
 | | no memory | skillmem |
 |---|---|---|
 | A fact told in session 1, asked in a fresh session 2 (5 scenarios × 2 runs) | **0 / 10** | **10 / 10** |
 | Questions about a real project, file access blocked (15 × 2 runs) | **0 / 30** | **28 / 30** |
+
+The control arm ran without skillmem, without a `CLAUDE.md` and with Claude Code's own memory
+off (and, in the second row, with file access blocked: how is not recorded), so the table
+shows that what skillmem stored reaches a new session. It does not compare skillmem
+with an agent that can read the project, a `CLAUDE.md` or Claude Code's own memory.
 
 ## Quickstart
 
@@ -126,7 +132,7 @@ with `SKILLMEM_AGENT`, so in a shared database "who learned this" stays
 answerable. `skillmem uninstall` removes all of them (`--no-editors` to keep
 the editor entries).
 
-`init --claude-code` registers the MCP server in `~/.claude.json` and the hooks in `~/.claude/settings.json` (idempotent, with backups). Use `--hooks minimal` for no hooks at all (only the deny rules for the owner-only commands, below), or `--hooks none` for MCP only. Hand-written memory files are imported with `skillmem migrate --source <dir>`; there is no per-turn import hook.
+`init --claude-code` registers the MCP server in `~/.claude.json` and the hooks in `~/.claude/settings.json` (idempotent, with backups). Use `--hooks minimal` for no hooks at all (only the deny rules for the owner-only commands, below), or `--hooks none` for MCP only. Neither removes hooks an earlier `init` installed: `skillmem uninstall` does. Hand-written memory files are imported with `skillmem migrate --source <dir>`; there is no per-turn import hook.
 
 ### Codex CLI
 
@@ -249,8 +255,8 @@ rules you wrote yourself.
 | UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt; a prompt that is only Claude Code's own task notifications or subagent reports is skipped |
 | PreToolUse | `tool-recall` | Skills/warnings for the Bash command or the edited file (including notebooks). Searched by what the call does and the file names in it, not by its directories and flags; silent unless a record holds one of those file names or at least `SKILLMEM_TOOL_RECALL_MIN_MATCH` of the words of one of its commands (default 0.6, never fewer than two; a preliminary value). One record is offered until it has been shown `SKILLMEM_TOOL_RECALL_SESSION_LIMIT` times in the session (default 2) |
 | PostToolUse | `test-witness` | Records that a test runner, run alone in Bash, succeeded, with the call's id and session; `mem_reinforce` needs this for `test_passed`, and spends each run once |
-| Stop | `session-recap` | Distills the session into a markdown note via `claude -p` — rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s), one note per session per day, titled with the date and the session. The child runs with no tools, no MCP servers and no hooks. The model gets `SKILLMEM_RECAP_TIMEOUT` seconds (default 85), in the hook at most 75 from its start: Claude Code ends the hook at 95 |
-| SessionEnd | `session-recap` | The session's last word, not rate-limited, so the closing turns still reach memory. Its own budget: `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45, or `SKILLMEM_RECAP_TIMEOUT` if that is lower), in the hook at most 40 from its start: Claude Code ends this hook at 60 |
+| Stop | `session-recap` | Distills the session into a markdown note via `claude -p`. **This sends text off the machine:** the last 50 KB of the text of the session's user and assistant messages goes to the model `SKILLMEM_RECAP_MODEL` (default `claude-haiku-4-5-20251001`) through your `claude` CLI, with whatever account and endpoint it is configured for. Tool calls, tool results and thinking are left out; text that is part of those messages (a paste, output the assistant quoted) is not, and nothing is redacted. Nothing is sent for a transcript under 20 lines or without `claude` on PATH. `SKILLMEM_NO_RECAP=1` in Claude Code's environment turns the hook off (`skillmem recap` by hand still sends). `init --hooks minimal` does not install the hook, and does not remove one already installed. Rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s; the limit is a stamp file in the state directory, and a hook that cannot write it is not limited), one note per session per day, titled with the date and the session. The child runs with no tools and no MCP servers, and with no hooks where the CLI accepts `--settings` and the settings file for it could be written (otherwise skillmem's own hooks still do nothing in the child, and yours run). The model gets `SKILLMEM_RECAP_TIMEOUT` seconds (default 85), in the hook at most 75 from its start: Claude Code ends the hook at 95 |
+| SessionEnd | `session-recap` | The session's last word, not rate-limited, so the closing turns can still reach memory. Sends the last 20 KB of the same text to the same model, on the same conditions. Its own budget: `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45, or `SKILLMEM_RECAP_TIMEOUT` if that is lower), in the hook at most 40 from its start: Claude Code ends this hook at 60 |
 
 All hooks are best-effort: a broken database or missing model never blocks Claude Code. Which is
 also why `skillmem hooks-status` exists — a hook that quietly stopped working looks exactly like
@@ -269,9 +275,11 @@ Anything a hook injects that you have not approved travels inside a marked block
 >>> END UNTRUSTED MEMORY
 ```
 
-The frame makes the boundary legible; it is not a guarantee that a model ignores an instruction
-sitting inside data. That guarantee comes from the reader having no tools — which is why the
-summariser has none.
+The frame makes the boundary legible to the agent that reads the memory, and that agent has its
+tools; it is not a guarantee that a model ignores an instruction sitting inside data. The
+summariser is another reader: it sees whole transcripts, so it is given no tools. An
+instruction it meets can still end up in its summary; the summary is a note you have not
+approved, and when skillmem injects it, it comes inside the same frame.
 
 **Approve in chat.** When a session saves a new rule, the Stop hook `pending-rules` shows it to you
 in full at the end of the reply (read from the database, not from the agent's text). Reply with just
@@ -301,9 +309,9 @@ skillmem skills-top              # list skills with strength bars
 skillmem decay --days 14         # manual decay + lifecycle sweep
 skillmem search "hash chain"     # kind `note` (recaps, `write`'s default) hidden; --notes to include
 skillmem trust skill-x           # approve a memory as a rule (--untrust to withdraw)
-skillmem recap                   # write a recap now, without waiting for the rate limit
+skillmem recap                   # write a recap now (sends the transcript's tail to the model)
 skillmem hooks-status            # what the hooks actually did: runs, skips, failures
-skillmem verify --strict         # check the tamper-evidence chain
+skillmem verify --strict         # history rows still chain, body files match
 skillmem export-all ./vault      # markdown round-trip, no lock-in
 skillmem import-vault ~/Obsidian/Notes   # owner-only: run it at a terminal
 skillmem schedule install        # decay daily 04:15, export weekly Sun 04:30
@@ -327,6 +335,36 @@ under the write lock, …), the function that enforces each, and their status at
 release. `tests/properties/` checks them. What is still open is listed under "Known issues" in
 the [CHANGELOG](CHANGELOG.md).
 
+### What `verify` checks
+
+`skillmem verify` checks that the history still in the database hangs together and that body
+files match the hash recorded for them. It is not proof that nothing was changed.
+
+| Done directly to the database or its files | `verify` |
+|---|---|
+| a history row edited (slug, title, text, time, author or reason) | reports a break |
+| a history row removed from the start or the middle | reports a break |
+| the body file of a live record changed, missing or unreadable | reports a body mismatch |
+| the newest history rows cut off the end | says OK |
+| the whole history deleted | says OK |
+| forged rows added after the last one, hashed to fit | says OK |
+| rows changed and the hashes from there on recomputed | says OK |
+| the current text of a record whose body is kept in the database, changed in place | says OK |
+
+Why: there is no key, and nothing is kept outside the database to compare against. The chain's
+last hash lives in the same file as its rows. A history row holds the version a change replaced
+(slug, title, text, time, author, reason and nothing else), so a record's current text is not in
+the chain until the next change. A body file is compared with a hash stored in that same
+database (title and body together, so a changed title of such a record is a mismatch too); the
+two changed together pass, and the files of deleted records are not looked at.
+Text is hashed after Unicode normalisation (NFC), so an edit that normalises to the same text is
+not a break.
+
+The check catches a careless edit or a damaged file. It does not catch someone who can write
+the database and rewrites the chain. Noticing a cut-off end needs the last hash kept somewhere
+else, and somewhere the database's writer cannot reach if the cut is deliberate; that is not
+built.
+
 ## Docker
 
 ```bash
@@ -341,7 +379,12 @@ keeps it.
 
 ## Benchmarks
 
-Retrieval quality on [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (Wu et al., ICLR 2025), full oracle set, **hybrid retrieval** (FTS5 BM25 + Snowball stemming + `paraphrase-multilingual-MiniLM-L12-v2` embeddings, RRF fusion), k=5, CPU only:
+Each number below comes with its revision, search mode, denominator and conditions. Where one of
+those was not recorded when the number was taken, the table says so instead of guessing.
+
+### LongMemEval (retrieval)
+
+Retrieval on [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (Wu et al., ICLR 2025), oracle set, k=5:
 
 | Question type | n | hit@5 | MRR |
 |---|---|---|---|
@@ -353,11 +396,20 @@ Retrieval quality on [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (W
 | single-session-preference | 30 | 0.833 | 0.465 |
 | temporal-reasoning | 132 | 0.780 | 0.579 |
 
-Median 0.76 s per query on a laptop CPU, no LLM calls, no network. The pipeline is deterministic: repeated runs produce identical numbers. Reproduce with `python bench/longmemeval.py --sample 0 -k 5` (see [bench/README.md](bench/README.md) for the oracle file and reporting rules — we don't publish bare percentages without stating the retrieval mode and embedding model, and we encourage other tools to do the same).
+| | |
+|---|---|
+| **Revision** | Published on 2026-08-30 in commit `5dbb70c`, when the package version was 0.9.0. The commit of the run itself was not recorded. The table has not been changed since and no later run of it is recorded. The README later called it "the 0.12 run"; the numbers are the ones published with 0.9.0 |
+| **Search mode** | Published as hybrid: FTS5 BM25 + Snowball stemming + `paraphrase-multilingual-MiniLM-L12-v2` embeddings, RRF fusion, CPU only. The run itself did not record it. The script searches with whatever the install has and carries on with BM25 alone when the embedding model does not load (a log warning if the model is missing from the cache, nothing if the `semantic` extra is not installed or `MEM_SEMANTIC=0`). Since this release its report has a `retrieval` field: `hybrid` when every stored turn of the evaluated questions got an embedding, `bm25` when none did, `mixed` otherwise (`none` if no question was evaluated) |
+| **Denominator** | 479 questions: those with at least one turn marked as holding the answer. The script skips the others and reports how many (`skipped_no_support`). A hit is such a turn among the top 5; MRR is over the same 479. The script times every sampled question, the skipped ones included (then and now); how many that was in this run is not recorded |
+| **Conditions** | The *oracle* file: each question is searched in a fresh database that holds only that question's own evidence sessions, one `document` record per turn. So the search space is a few sessions, not a long history, and not a database of mixed kinds. The script of that time did not store session dates: every turn got the time it was inserted (dates are stored since #9, 2026-10-16). The reported time, median 0.76 s on a laptop CPU, is per question and includes storing that question's sessions (and embedding them, in a hybrid run): it is not search latency. No LLM calls, and no network once the embedding model is in the cache. The README of the time said repeated runs produce identical numbers; the repeats are not recorded |
+
+Run it with `python bench/longmemeval.py --sample 0 -k 5` (see [bench/README.md](bench/README.md) for the oracle file and the reporting rules: no bare percentage without the retrieval mode and the embedding model). The current code was not run against the dataset for this README, so whether it still gives the table's numbers is not known.
+
+The 0.13.0 CHANGELOG gives an overall hit@5 of **0.889** and calls it unchanged by that release's recap weighting. The repository has no denominator, per-type table, MRR, search mode or revision for that number. Whatever run it came from, the weighting could not have moved it: the benchmark stores turns as `document` records, and the weighting touches only `note` and `session` ones. So it says nothing about the weighting either way.
 
 ### Does the agent remember?
 
-LongMemEval measures retrieval. This measures answers: `claude -p` with clean settings (no
+LongMemEval measures retrieval. This measured answers: `claude -p` with clean settings (no
 `CLAUDE.md`, Claude Code's own auto-memory off), the same model and prompt in both arms, only
 skillmem's hooks and MCP server toggled.
 
@@ -365,14 +417,33 @@ skillmem's hooks and MCP server toggled.
 |---|---|---|
 | **Cross-session recall.** Session 1 is told a decision ("release moves to Nov 14, codename Falcon, owner Timur"), session 2 is a new process asked about it. 5 scenarios × 2 runs | 0 / 10 | **10 / 10** |
 | **Real-project questions.** 15 questions whose answers are in a ~9,300-entry working database, agent forbidden to read files. × 2 runs | 0 / 30 | **28 / 30** |
-| Retrieval on the same database: correct entry in the top 3, 30 queries (0.12 → 0.13) | — | 18 → **26 / 30** |
+| **Retrieval on the same database:** correct entry in the top 3, 30 queries (0.12 → 0.13) | — | 18 → **26 / 30** |
 
-The 0.13 change behind the last row — session recaps ranked at half weight so they stop
-outranking short curated rules — left LongMemEval at hit@5 **0.889** (the table above is the
-0.12 run). Caveats we'd rather state than have pointed out: the samples are small, the database
-and questions are the author's own, and the cross-session facts are stated explicitly, which is
-easier than a decision smeared across an hour of discussion. Without memory the agent answered
-"I don't know" every time rather than guessing.
+| | Cross-session recall | Real-project questions | Retrieval on the same database |
+|---|---|---|---|
+| **Revision** | Published 2026-10-23 in commit `7f8a059`, the day 0.13.0 was released. Commit of the run, model and Claude Code version: not recorded | Same | "0.12 → 0.13"; a code comment dates the query set 2026-10-21. Commits: not recorded |
+| **Search mode** | Not recorded: the hooks and the MCP server as installed. In the current code auto-recall and `mem_recall` are hybrid only if the embedding model is in the cache, and tool-recall is lexical since 0.13 | Same | Not recorded |
+| **Denominator** | 10 runs per arm: 5 scenarios × 2 | 30 runs per arm: 15 questions × 2 | 30 queries; a hit is the expected entry in the top 3. Number of passes: not recorded |
+| **Conditions** | Session 2 is a new process. The fact is stated outright in session 1. Which database, whether the control could read files (session 1's transcript is one), how answers were graded: not recorded | The author's own database and questions. Described when published as "file access blocked" and "agent forbidden to read files"; how that was enforced, and how answers were graded: not recorded | Same database, the author's own queries and expected entries |
+
+What these numbers can and cannot carry:
+
+- The control arm ran without skillmem, without a `CLAUDE.md` and with Claude Code's own memory
+  off; in the project test its file access was blocked, by means that were not recorded. It
+  answered "I don't know" in every run rather than guessing. An arm set up not to
+  have the fact is expected to score about zero, so the two rows show that a fact skillmem
+  stored reaches a new session and is used. They do not compare skillmem with an agent that can
+  read the project, with a `CLAUDE.md`, or with Claude Code's built-in memory.
+- The scenarios, the questions, the database (private) and the raw results are not in this
+  repository, so the numbers cannot be reproduced from it. `bench/ab/` is a different harness:
+  it wires two recall hooks and no MCP server, ships six placeholder tasks, and grades an answer
+  with a regex.
+- The samples are small, and the cross-session facts are stated explicitly, which is easier than
+  a decision smeared across an hour of discussion.
+- The last row is the 0.13 change that ranks session recaps at half weight, so they stop
+  outranking short curated rules. The code comment that records it says 0.3 scored the same as
+  0.5 on these 30 queries: the weight was tried on the set it is reported on, so the row is a
+  fit, not a held-out result.
 
 ## License
 

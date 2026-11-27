@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+- **README says what `verify` checks, what leaves the machine, and where each
+  number comes from.** Three claims said more than the code does. No behaviour
+  of the package changed; one benchmark script reports more.
+  - `verify`. The README promised that it "detects any after-the-fact
+    tampering". It walks the history rows that are still there and checks
+    that each chains to the one before, and that the body files of live
+    records match their recorded hash. A row edited, or removed from the start
+    or the middle, is reported. The newest rows cut off the end, the whole
+    history deleted, rows forged onto the end, a chain rewritten with
+    recomputed hashes and a record's current text changed in place (a body
+    kept in the database) all pass:
+    there is no key and nothing is kept outside the database. The README now
+    says exactly that, in a table (*What `verify` checks*), and so does
+    `skillmem verify --help` (which also says that `--strict` exits non-zero
+    on a body mismatch, as it did). A clean result prints `OK: the history
+    rows present chain, body files match`; it was `OK: chain intact, bodies
+    match`. The check itself is unchanged; noticing a cut-off end is not
+    built.
+  - "No cloud". True of storing and searching. Not true of the session recap:
+    the `session-recap` hook, on by default, and the `skillmem recap` command
+    send the last 50 KB (20 KB at session end) of the text of the session's
+    user and assistant messages to a model through the `claude` CLI, nothing
+    redacted. The README says so next to each such claim and in the hook
+    table, with the hook's switch (`SKILLMEM_NO_RECAP=1`, which does not cover
+    the command) and when nothing is sent; `skillmem recap --help` and
+    `init --help` say it too. The Claude Code plugin's description said
+    "nothing leaves the machine"; it names the recap now. "Offline" mentions
+    the one-time model download. `init --hooks minimal` (or `none`) after a
+    full install leaves the installed hooks in place, the recap included; the
+    README says so. The hook table no longer says the recap's child runs with
+    no hooks whatever the CLI: that needs a CLI with `--settings` and a
+    settings file that could be written. And having no tools is no longer
+    called a guarantee that the summariser ignores an instruction in the
+    transcript: it limits what the instruction can do. The recap's rate
+    limit is said to hold only while its stamp file can be written.
+  - Measurements in the README. Each states its revision, search mode,
+    denominator and conditions, and says "not recorded" where that is the
+    case, which is often:
+    - the LongMemEval table (hit@5 0.871, 479 questions) was published with
+      0.9.0 (commit `5dbb70c`) and has not been updated since; the commit of
+      the run and the mode it actually ran in were not recorded, and no later
+      run of the table is. Its 0.76 s is per question and includes storing that
+      question's sessions. The current code was not run for this entry;
+    - the 0.889 that 0.13.0 reported as "unchanged" by the recap weighting
+      could not have been changed by it: the benchmark stores `document`
+      records and the weighting touches `note` and `session` only;
+    - 0/10 vs 10/10 and 0/30 vs 28/30: the control arm ran without skillmem,
+      without a `CLAUDE.md` and with Claude Code's own memory off, and in
+      the second test with file access blocked (how is not recorded). The
+      numbers show
+      that a stored fact reaches a new session; they are not a comparison
+      with another way of remembering. Scenarios, questions, database, raw
+      results, model and grading are not in the repository; `bench/ab/` is a
+      different harness;
+    - 18 → 26/30 is reported on the queries the weight was tried on.
+
+    The line "Retrieval quality is measured, not asserted" is gone.
+    `bench/ab/README.md` says the same of its own figures, and
+    `bench/README.md` asks for `hit@k`, which the script computes, not
+    `recall@k`. Not gone over:
+    numbers in released entries of this file, such as 0.13.0's 1.45 s → 0.2 s
+    for tool-recall, which has no sample size, machine or method recorded.
+  - `bench/longmemeval.py` reports what the stored turns allowed
+    (`retrieval`: `hybrid` when every turn of the evaluated questions got an
+    embedding, `bm25` when none did, `mixed` otherwise, `none` when no
+    question was evaluated; `turns_stored`,
+    `turns_embedded`, `embedding_model`). Search carries on with BM25 when the model does not
+    load, so a number could be published as hybrid without being one. It
+    also says what its time covers (`seconds_cover`): every sampled question,
+    storing included, skipped questions too.
+  - The strength bullet at the top no longer says strength rises "only" on
+    outside evidence: that holds over MCP, and the CLI, HTTP API and library
+    take the caller's word, as the table below it already said.
+  - The plugin listing said hooks on five events; there are six.
+
+  No numbers were re-measured for this entry, and no comparison with other
+  memory tools was added.
+
 - **tool-recall stays silent unless the call matches.** The whole command (or
   path) was the query and the search is an OR of its words: every directory on
   the way to a file, every flag and every `cd` was a term, one shared word was

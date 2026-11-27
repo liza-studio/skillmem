@@ -29,6 +29,25 @@ is argued about.
 3. **Six tasks is a stand, not a benchmark.** It answers "did this change
    hurt what recall is for" on YOUR corpus. It does not rank memory systems.
 
+## Where the numbers in this file come from
+
+Every figure quoted in this file (37% → 62% on 100 questions, 18/18 → 15/18,
+17–18/18 against 6–7/18, the ±1 noise, the token figures) is from the
+author's own runs on a private database. They were published with this
+harness on 2026-09-27 (commit `ca69792`, 0.12.0, which added this file);
+when they were run is not recorded. Not recorded either: the commit, the model, the Claude Code
+version, the search mode (hybrid or BM25 alone), the tasks, how the answers
+were graded, and whether every figure came through this harness. The tasks,
+the database and the result files are not in this repository.
+
+The harness does not fence the control arm in. Neither arm gets a
+`CLAUDE.md`, but both run with `--permission-mode bypassPermissions` and
+every tool, on the same machine, with `SKILLMEM_DB` in the environment. What
+the control arm could reach in those runs is not recorded.
+
+Read these figures as the reason the harness exists, not as results you can
+check.
+
 ## Running it
 
     SKILLMEM_DB=~/Library/Application\ Support/skillmem/memory.db bench/ab/run.sh
