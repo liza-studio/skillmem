@@ -145,8 +145,53 @@
   is recorded as `self_report`, strength stays put and the response has a
   `warning`. Run `skillmem init --claude-code` again to get the hook: without
   it (and on other MCP clients) `test_passed` never raises strength. CLI,
-  library and HTTP callers are unchanged. `diff_accepted` and `user_confirmed`
-  remain unwitnessed claims.
+  library and HTTP callers are unchanged.
+
+- **One test run confirms one skill, once, in the session that ran it; the
+  agent's word for a diff or for the owner raises nothing over MCP.** The
+  witness above was a time stamp beside the database: for ten minutes after
+  one green run every `mem_reinforce(test_passed)` counted, for any skill,
+  from any session on that database, as often as it was called. Now:
+  - the hook records each run with the tool call's id and the session id
+    Claude Code hands it; the MCP server takes only runs of its own session
+    (`CLAUDE_CODE_SESSION_ID`, which Claude Code 2.1.318 sets for a stdio
+    server). A run the harness gave no session (Claude Code always gives
+    one) backs any server on that database, and one it gave no id gets an
+    id of its own, so the same event delivered twice without an id is two
+    runs; a server that was told no session cannot take a session's run,
+    so on a Claude Code that does not set the variable `test_passed` raises
+    nothing. Not checked: whether the variable follows `/clear` or `/resume`
+    inside a running interactive session;
+  - a run is spent in the transaction that moves the strength (new table
+    `evidence_used`, created on open; no schema version change): a second
+    call, a parallel one, another skill or a restarted server gets
+    `self_report`. Two skills confirmed by one test run take two runs;
+  - a run older than the skill's last change (its text or its metadata)
+    does not confirm it, since it tested something else: saving or editing a
+    skill and then reporting the run that preceded it is a `self_report`.
+    Both times are kept to the second, and a run in the second of the change
+    counts;
+  - hooks write the witness file one at a time (a lock file beside it, waited
+    for one second at most: a hook that cannot have it records no run), keep
+    the runs still inside the ten minutes and drop expired ones. An id seen
+    again keeps its first time. The file is readable by its owner only (one
+    left by the earlier hook is replaced), only a regular file is read or
+    appended to, and `uninstall --purge-db` removes it with the database;
+  - `diff_accepted` and `user_confirmed` over MCP are recorded as
+    `self_report`: nothing on that surface can tell them from the agent's
+    opinion. The owner records them with `skillmem reinforce <slug>
+    --evidence user_confirmed`. In the library, `runs=` back `test_passed`
+    only;
+  - whatever is not backed keeps the `self_report` behaviour (recency and
+    `access_count` move, strength and `confirmed_count` do not) and the
+    response's `warning` says which of these it was. A backed call returns
+    the run as `evidence_id`.
+  The CLI, the library and the HTTP API are still not checked: they take all
+  three kinds on the caller's word and count every call (`S.reinforce` takes
+  the runs as `runs=`; without them it is the old behaviour). An agent with a
+  shell can still fake a run, or call the CLI. Restart running MCP servers
+  after the update: one started from the code before this change reads only
+  the witness file's date and still counts a run any number of times.
 
 ## 0.13.0
 

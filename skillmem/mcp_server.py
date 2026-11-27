@@ -291,6 +291,17 @@ def _tool_recall(args: dict[str, Any]) -> list[TextContent]:
     return _ok(payload)
 
 
+#: Evidence nothing outside the agent can back over MCP: there is no signal
+#: here that a diff was accepted or that the owner said so.
+_AGENTS_WORD = frozenset({"diff_accepted", "user_confirmed"})
+
+
+def _session_id() -> str | None:
+    """The Claude Code session this stdio server was started for, if it was
+    told (CLAUDE_CODE_SESSION_ID); the test-witness hook gets the same id."""
+    return S.run_key(os.environ.get("CLAUDE_CODE_SESSION_ID"))
+
+
 def _tool_reinforce(args: dict[str, Any]) -> list[TextContent]:
     """Record a skill's outcome. Strength moves only on outside evidence."""
     slug = args.get("slug")
@@ -300,17 +311,52 @@ def _tool_reinforce(args: dict[str, Any]) -> list[TextContent]:
     if evidence not in S.EVIDENCE_WEIGHTS:
         return _err(f"unknown evidence: {evidence}; expected one of "
                     f"{', '.join(sorted(S.EVIDENCE_WEIGHTS))}")
-    # the agent's word is not a test run: the harness has to have seen one
-    unwitnessed = evidence == "test_passed" and not S.witnessed_pass()
+    claimed, runs, minutes = evidence, None, S.WITNESS_TTL_SECONDS // 60
+    seen: list[S.WitnessedRun] = []
+    session = _session_id()
+    if evidence == "test_passed":
+        # the agent's word is not a test run: the harness has to have seen one,
+        # in this session, and one run is counted once
+        seen = S.witnessed_runs()
+        runs = [r for r in seen if r.session is None or r.session == session]
+    elif evidence in _AGENTS_WORD:
+        evidence = "self_report"
     conn = _shared_conn()
-    result = S.reinforce(conn, slug, evidence="self_report" if unwitnessed else evidence,
-                         surface="mcp")
+    result = S.reinforce(conn, slug, evidence=evidence, surface="mcp", runs=runs)
     if not result:
         return _err(f"not found, or not a skill: {slug}")
-    if unwitnessed:
+    why = result.pop("unbacked", None)
+    if claimed in _AGENTS_WORD:
+        result["warning"] = (
+            f"Recorded as self_report, strength unchanged: over MCP nothing but the "
+            f"agent's own word backs {claimed}. Confirming it is the owner's to do, "
+            "not the agent's."
+        )
+    elif why == "spent":
+        result["warning"] = (
+            "Recorded as self_report, strength unchanged: every test run the "
+            f"test-witness hook saw in this session in the last {minutes} minutes was "
+            "already counted. One run confirms one skill, once; a new confirmation "
+            "takes a new run."
+        )
+    elif why == "older-than-skill":
+        result["warning"] = (
+            "Recorded as self_report, strength unchanged: the test run the test-witness "
+            "hook saw is older than this skill's last change (its text or its "
+            "metadata), so it did not test it. Run the tests again after the change."
+        )
+    elif why and seen and not runs:
+        result["warning"] = (
+            "Recorded as self_report, strength unchanged: the test-witness hook saw a "
+            f"test pass in the last {minutes} minutes only in another session"
+            + ("" if session else " (this MCP server was not told its own: no "
+                                  "CLAUDE_CODE_SESSION_ID)")
+            + ". A run confirms a skill in the session that ran it."
+        )
+    elif why:
         result["warning"] = (
             "Recorded as self_report, strength unchanged: the test-witness hook saw no "
-            f"test pass in the last {S.WITNESS_TTL_SECONDS // 60} minutes. It only sees a "
+            f"test pass in the last {minutes} minutes. It only sees a "
             "test runner run alone (not piped, chained or in the background) under "
             "Claude Code with `skillmem init --claude-code` hooks."
         )
@@ -537,14 +583,17 @@ TOOLS: list[Tool] = [
         name="mem_reinforce",
         description=(
             "Record how a recalled skill turned out, so strength reflects results. "
-            "WRITES the skill's counters. `evidence`: test_passed / diff_accepted / "
-            "user_confirmed raise strength; failure lowers it; the default "
-            "self_report only refreshes recency — your own judgement that it helped "
-            "is not evidence. test_passed counts only if the harness saw a test "
-            "runner exit 0 in the last 10 minutes (run it alone, not piped); "
-            "otherwise it is recorded as self_report and `warning` says so. Each call counts; calling twice for one outcome "
-            "double-counts. Fails for an unknown slug or a record that is not a "
-            "skill. Returns slug, strength, access_count and the evidence recorded. "
+            "WRITES the skill's counters. `evidence`: test_passed raises strength; "
+            "failure lowers it; the default self_report only refreshes recency — "
+            "your own judgement that it helped is not evidence. test_passed counts "
+            "only if the harness saw a test runner exit 0 in this session in the "
+            "last 10 minutes (run it alone, not piped), after the skill was last "
+            "changed; each run counts once, for one skill. diff_accepted and "
+            "user_confirmed cannot be checked over MCP. Whatever is not backed is "
+            "recorded as self_report, strength unchanged, and `warning` says why. "
+            "Every call adds to access_count. Fails for an unknown slug or a record "
+            "that is not a skill. Returns slug, strength, the counters and the "
+            "evidence recorded. "
             "Use mem_update to correct a skill's text instead; use mem_pin for a rule "
             "that must never decay."
         ),
@@ -558,10 +607,12 @@ TOOLS: list[Tool] = [
                              "user_confirmed", "failure"],
                     "description": (
                         "What confirms the outcome. self_report (default): you "
-                        "judged it useful — recorded, not rewarded. test_passed / "
-                        "diff_accepted / user_confirmed: outside signal, raises "
-                        "strength. failure: the task went wrong after applying "
-                        "it, lowers strength."
+                        "judged it useful — recorded, not rewarded. test_passed: "
+                        "a test run the harness saw pass in this session, raises "
+                        "strength once per run. diff_accepted / user_confirmed: "
+                        "recorded as self_report over MCP (confirming them is "
+                        "the owner's to do). failure: the task went wrong "
+                        "after applying it, lowers strength."
                     ),
                 },
             },

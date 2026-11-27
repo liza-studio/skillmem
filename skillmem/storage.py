@@ -16,12 +16,13 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Any, Iterable, Iterator
+from typing import Callable, Any, Iterable, Iterator, NamedTuple, Sequence
 
 from platformdirs import user_data_dir
 
@@ -245,6 +246,18 @@ CREATE INDEX IF NOT EXISTS idx_history_slug ON memory_history(slug);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
+);
+
+-- Outside evidence already counted: one id moves strength once. The row is
+-- written in the transaction that moves it (reinforce). Idempotent CREATE.
+CREATE TABLE IF NOT EXISTS evidence_used (
+    evidence     TEXT NOT NULL,           -- the kind: test_passed
+    evidence_id  TEXT NOT NULL,           -- the harness's id of the run
+    slug         TEXT NOT NULL,           -- the skill it confirmed
+    content_hash TEXT,                    -- ... as its text was then
+    session_id   TEXT,                    -- the session the run was seen in
+    used_at      INTEGER NOT NULL,
+    PRIMARY KEY (evidence, evidence_id)
 );
 
 -- Phase 4 groundwork: recall traces. One row per recall event records which
@@ -2564,10 +2577,37 @@ FAILURE_FACTOR = 0.7
 WITNESS_TTL_SECONDS = 600
 
 
+#: The witness file is rewritten without its expired runs past this size.
+WITNESS_MAX_BYTES = 16 * 1024
+_WITNESS_ID_MAX = 128
+#: What is read of it, from the end: some ten thousand runs.
+_WITNESS_READ_MAX = 1024 * 1024
+
+
+class WitnessedRun(NamedTuple):
+    """One test run the PostToolUse hook saw succeed."""
+    id: str                 # the harness's id of the tool call, or one made up for it
+    session: str | None     # the session it ran in; None when the harness named none
+    at: int                 # when the hook saw it
+
+
+def run_key(value: Any) -> str | None:
+    """A run or session id as the witness file and ``evidence_used`` hold it:
+    the hook and the MCP server both ask here, so the two sides compare equal.
+    Anything but a non-empty string is no id; a long or unprintable one is
+    kept as its hash."""
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) > _WITNESS_ID_MAX or not value.isascii() or not value.isprintable():
+        return "sha256:" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+    return value
+
+
 def witness_path(db_path: Path | str | None = None) -> Path:
-    """The file whose mtime says the PostToolUse hook saw a test pass. Beside
-    the database, so a witness backs that database only (INV-12); no MCP tool
-    takes a path, and it holds no text a tool could reach."""
+    """The file the PostToolUse hook lists the test runs it saw pass in, one
+    JSON line each (id, session, time). Beside the database, so a witness
+    backs that database only (INV-12); no MCP tool takes a path, and it holds
+    no text a tool could reach."""
     db = Path(db_path).expanduser() if db_path else default_db_path()
     return db.with_name(db.name + ".test-witness")
 
@@ -2582,6 +2622,137 @@ def witnessed_pass(db_path: Path | str | None = None) -> bool:
     return -1 <= age <= WITNESS_TTL_SECONDS
 
 
+def _witness_lines(path: Path, now: float) -> list[WitnessedRun]:
+    """The runs in the file still inside the window, oldest first, each id once."""
+    try:
+        # a regular file only, and never a wait: opening a FIFO left at this
+        # path would hold the MCP server until someone wrote to it
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            # the newest lines are the last ones
+            fh.seek(max(0, info.st_size - _WITNESS_READ_MAX))
+            raw = fh.read(_WITNESS_READ_MAX)
+    except OSError:
+        return []
+    runs: dict[str, WitnessedRun] = {}
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rid, session, at = rec.get("id"), rec.get("session"), rec.get("at")
+        if (not isinstance(rid, str) or not rid or type(at) is not int
+                or not (session is None or (isinstance(session, str) and session))):
+            continue
+        # an id is as old as its first line here, expired or not: the event
+        # delivered again later does not make an old run a new one
+        if rid not in runs or at < runs[rid].at:
+            runs[rid] = WitnessedRun(rid, session, at)
+    return sorted((r for r in runs.values() if -1 <= now - r.at <= WITNESS_TTL_SECONDS),
+                  key=lambda r: r.at)
+
+
+#: How long a hook waits for another hook's write of the witness file.
+WITNESS_LOCK_WAIT_SECONDS = 1.0
+
+
+@contextmanager
+def _witness_lock(path: Path) -> Iterator[None]:
+    """One writer of the witness file at a time: two hooks finishing together
+    would each rewrite it without the other's run. An OS lock on a file of its
+    own, released by the kernel however the holder dies; held for one small
+    write, and waited for ``WITNESS_LOCK_WAIT_SECONDS`` at most: a hook that
+    cannot have it records nothing (OSError) rather than hold the session.
+    Readers take none."""
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b") as f:
+        deadline = time.monotonic() + WITNESS_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        yield
+
+
+def record_test_run(db_path: Path | str | None = None, *, run_id: Any = None,
+                    session_id: Any = None) -> str:
+    """The hook's side: note one test run it saw succeed. ``run_id`` is the
+    harness's id of the tool call (a run without one gets its own, so it is
+    still spent once), ``session_id`` the session it ran in. Returns the id.
+
+    Runs still inside the window are kept (the last megabyte of them);
+    expired ones go when the file is past ``WITNESS_MAX_BYTES`` or was last
+    written outside the window.
+    """
+    path = witness_path(db_path)
+    rid = run_key(run_id) or "run-" + _uuid.uuid4().hex
+    with _witness_lock(path):
+        now = time.time()
+        line = json.dumps({"id": rid, "session": run_key(session_id), "at": int(now)}) + "\n"
+        try:
+            info = path.lstat()      # a link is not followed, it is replaced
+            # ... or a file others may read (one #17 made): it now holds ids
+            rewrite = (not stat.S_ISREG(info.st_mode) or info.st_size > WITNESS_MAX_BYTES
+                       or not -1 <= now - info.st_mtime <= WITNESS_TTL_SECONDS
+                       or (os.name != "nt" and info.st_mode & 0o077 != 0))
+        except OSError:
+            rewrite = True
+        if not rewrite:
+            # not a wait either way: a file that stopped being a regular one
+            # since the stat fails here, and the hook says so in its log
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{path} is not a regular file")
+                # on a line of its own even after a write that was cut short
+                fh.write("\n" + line)
+            return rid
+        keep = _witness_lines(path, now)
+        # an id seen before keeps its first time (_witness_lines). Once its
+        # line is dropped here as expired, a late repeat of it is a new run.
+        text = "".join(json.dumps({"id": r.id, "session": r.session, "at": r.at}) + "\n"
+                       for r in keep) + ("" if any(r.id == rid for r in keep) else line)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+        try:
+            # ids of sessions and tool calls: the owner's to read
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return rid
+
+
+def witnessed_runs(db_path: Path | str | None = None) -> list[WitnessedRun]:
+    """The test runs the hook saw pass within the window, oldest first, of
+    every session: the caller picks its own. Whether one was already counted
+    is the database's to say (``reinforce``)."""
+    if not witnessed_pass(db_path):
+        return []
+    return _witness_lines(witness_path(db_path), time.time())
+
+
 def reinforce(
     conn: sqlite3.Connection,
     slug: str,
@@ -2589,6 +2760,7 @@ def reinforce(
     evidence: str = "self_report",
     visible: Callable[[dict[str, Any]], bool] | None = None,
     surface: str = "library",
+    runs: Sequence[WitnessedRun] | None = None,
 ) -> dict[str, Any] | None:
     """Record that a skill was used, and move its strength by the evidence.
 
@@ -2600,21 +2772,55 @@ def reinforce(
 
     Only a live, visible skill is reinforced, and ``visible`` (the HTTP
     caller's predicate) is asked of the row read under the write lock.
+
+    ``runs`` are the witnessed test runs that may back ``test_passed``; None
+    is a caller nobody checks (the CLI, the library), and with ``runs`` given
+    no other evidence raises strength. One run backs one confirmation, ever: the oldest still in the window, not yet
+    counted and not older than the skill's last change is spent in the transaction that moves the strength
+    (``evidence_used``), and the result names it as ``evidence_id``. With
+    none left the call is recorded as ``self_report``, and ``unbacked`` says
+    why: ``no-run``, ``spent`` or ``older-than-skill``.
     """
     if evidence not in EVIDENCE_WEIGHTS:
         raise ValueError(
             f"unknown evidence {evidence!r}; expected one of "
             f"{', '.join(sorted(EVIDENCE_WEIGHTS))}"
         )
-    now = _now()
     with tx(conn):
+        now = _now()        # under the lock: the wait for it counts against a run's window
         row = conn.execute(
-            f"SELECT {_VIEW_COLUMNS} FROM memory_items WHERE slug = ? AND deleted_at IS NULL "
+            f"SELECT {_VIEW_COLUMNS}, updated_at, content_hash FROM memory_items "
+            "WHERE slug = ? AND deleted_at IS NULL "
             "AND kind = 'skill' AND lifecycle != 'archived'",
             (slug,),
         ).fetchone()
         if not row or (visible is not None and not visible(_visibility_view(row))):
             return None
+        spent = unbacked = None
+        if runs is not None and EVIDENCE_WEIGHTS[evidence] > 0:
+            why: set[str] = set()
+            # a test run backs test_passed and nothing else
+            for run in runs if evidence == "test_passed" else ():
+                if not -1 <= now - run.at <= WITNESS_TTL_SECONDS:
+                    continue          # it left the window while this waited for the lock
+                if conn.execute("SELECT 1 FROM evidence_used WHERE evidence = ? "
+                                "AND evidence_id = ?", (evidence, run.id)).fetchone():
+                    why.add("spent")
+                elif run.at < row["updated_at"]:
+                    # it ran before the record was last changed: it tested
+                    # something else. To the second, as updated_at is kept.
+                    why.add("older-than-skill")
+                else:
+                    spent = run
+                    conn.execute(
+                        "INSERT INTO evidence_used (evidence, evidence_id, slug, "
+                        "content_hash, session_id, used_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (evidence, run.id, slug, row["content_hash"], run.session, now))
+                    break
+            if spent is None:
+                evidence = "self_report"
+                unbacked = next((w for w in ("older-than-skill", "spent") if w in why),
+                                "no-run")
         # relative arithmetic, so concurrent confirmations add up
         if evidence == "failure":
             # an agent's report does not walk the owner's rule below
@@ -2638,10 +2844,15 @@ def reinforce(
             "SELECT strength, access_count, confirmed_count, failure_count "
             "FROM memory_items WHERE id = ?", (row["id"],),
         ).fetchone()
-    return {"slug": slug, "strength": round(fresh["strength"], 3),
-            "access_count": fresh["access_count"], "evidence": evidence,
-            "confirmed_count": fresh["confirmed_count"],
-            "failure_count": fresh["failure_count"]}
+    result = {"slug": slug, "strength": round(fresh["strength"], 3),
+              "access_count": fresh["access_count"], "evidence": evidence,
+              "confirmed_count": fresh["confirmed_count"],
+              "failure_count": fresh["failure_count"]}
+    if spent is not None:
+        result["evidence_id"] = spent.id
+    if unbacked is not None:
+        result["unbacked"] = unbacked
+    return result
 
 
 def reinforce_retrieved(

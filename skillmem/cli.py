@@ -1672,7 +1672,7 @@ def uninstall(ctx: click.Context, claude_code: bool, codex: bool,
             report["warnings"].append(f"body files: {exc}")
         # the database before its body files: Windows refuses to delete a file
         # another process has open, and its records were left without their text
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", ".test-witness", ".test-witness.lock"):
             f = db.with_name(db.name + suffix)
             if f.exists():
                 try:
@@ -2278,10 +2278,12 @@ def decay(ctx: click.Context, days: int) -> None:
               help="What confirms the outcome. Only outside evidence moves strength.")
 @click.pass_context
 def reinforce(ctx: click.Context, slug: str, evidence: str) -> None:
-    """Record how a skill turned out (mirrors mem_reinforce).
+    """Record how a skill turned out: the owner's side of mem_reinforce.
 
     Strength rises only on evidence from outside the agent's own judgement;
     the default `self_report` refreshes recency without rewarding anything.
+    Nothing is checked here, unlike over MCP: the evidence is taken on the
+    caller's word and every call counts.
     """
     conn = _conn(ctx.obj["db_path"])
     result = S.reinforce(conn, slug, evidence=evidence)

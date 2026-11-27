@@ -1595,7 +1595,10 @@ def test_witness(ctx: click.Context) -> None:
     if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & set(command.split()):
         _outcome(STATUS_SKIP, "skip:not-a-test-run")
         return
-    S.witness_path((ctx.obj or {}).get("db_path")).touch()
+    # by the tool call's id and its session: one run backs one confirmation,
+    # in the session that ran it (storage.reinforce)
+    S.record_test_run((ctx.obj or {}).get("db_path"), run_id=data.get("tool_use_id"),
+                      session_id=data.get("session_id"))
     _outcome(STATUS_OK, "witnessed")
 
 
