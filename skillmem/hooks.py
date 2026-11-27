@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import shutil
 import sqlite3
@@ -114,7 +115,10 @@ class HookCommand(click.Command):
         def arm(seconds: float) -> threading.Timer:
             timer = threading.Timer(seconds, die)
             timer.daemon = True
-            timer.start()
+            try:
+                timer.start()
+            except RuntimeError:
+                pass    # no thread to be had: the hook still runs, the alarm still guards it
             return timer
 
         watchdog = arm(event["limit"])
@@ -1230,14 +1234,19 @@ class _Terms:
     def cut(self) -> int:
         """The next words belong to another command. Returns the group that
         was being filled, for `back` after a `$(...)` in the middle of one."""
-        was = self._at
+        # an empty one would be filled by the `$(...)` itself (`OUT=$(a b) c d`):
+        # what follows it is then a group of its own
+        was = self._at if self.groups[self._at] else -1
         if self.groups[-1]:
             self.groups.append([])
         self._at = len(self.groups) - 1
         return was
 
     def back(self, group: int) -> None:
-        self._at = group
+        if group < 0:
+            self.cut()
+        else:
+            self._at = group
 
     def word(self, word: str, argument: bool = False) -> None:
         for token in self._useful(word, argument):
@@ -1270,10 +1279,56 @@ class _Terms:
         self.files.append(word)
 
 
-def _shell_words(text: str) -> list[tuple[str, bool | None]]:
+# around the words of a `$(...)` found inside double quotes (see _shell_words)
+_SUBST_OPEN, _SUBST_CLOSE = "$(", "$)"
+
+
+def _substitutions(text: str) -> list[str]:
+    """The commands a double-quoted string runs: its `$(...)` and backticks."""
+    found: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+        elif text.startswith("$((", i):         # arithmetic runs nothing
+            end = text.find("))", i)
+            i = n if end < 0 else end + 2
+        elif text.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text[j] == "\\":
+                    j += 1
+                elif text.startswith("<<", j) and not text.startswith("<<<", j):
+                    # a here-document: its text is no command and its brackets
+                    # close nothing (`git commit -m "$(cat <<'EOF' … EOF)"`);
+                    # _shell_words leaves the text out, the rest is the command's
+                    j, depth = n, 1
+                    break
+                elif text[j] == "'":          # `printf ')'`: no bracket of the command's
+                    end = text.find("'", j + 1)
+                    j = n - 1 if end < 0 else end
+                else:
+                    depth += (text[j] == "(") - (text[j] == ")")
+                j += 1
+            j = min(j, n)
+            found.append(text[i + 2:j - 1] if not depth else text[i + 2:])
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j
+            found.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return found
+
+
+def _shell_words(text: str, depth: int = 0) -> list[tuple[str, bool | None]]:
     """The words of a shell line, each with whether any of it was quoted, and
     its operators (`;`, `|`, `>`, a line break, ...) with None. Comments and
     the bodies of here-documents are left out: they are not the command.
+    What a double-quoted word substitutes (`"$(git push)"`) is a command that
+    runs: its words come before the word, between _SUBST_OPEN and _SUBST_CLOSE.
 
     Not `shlex`: it forgets what was quoted, and a quoted argument is a
     message or a pattern where a bare one is a subcommand or a file."""
@@ -1308,6 +1363,11 @@ def _shell_words(text: str) -> list[tuple[str, bool | None]]:
             while j < n and text[j] != ch:
                 j += 2 if ch == '"' and text[j] == "\\" else 1
             inner = text[i + 1:j]                   # unclosed: the rest of the text
+            if ch == '"' and depth < 3 and not wants_delimiter:   # `<<"$(x)"` runs nothing
+                for body in _substitutions(inner):
+                    out.append((_SUBST_OPEN, None))
+                    out.extend(_shell_words(body, depth + 1))
+                    out.append((_SUBST_CLOSE, None))
             # what `sh -c "…"` hands on has its \" and \\ already read
             buf.append(re.sub(r'\\(["\\$`])', r"\1", inner) if ch == '"' else inner)
             in_word = quoted = True
@@ -1356,10 +1416,23 @@ def _bash_terms(command: str, terms: _Terms, depth: int = 0) -> None:
     skip_next = False           # the target of a redirection
     outer: list[tuple[Any, ...]] = []       # the commands a `(` interrupted
     for word, quoted in _shell_words(command):
+        if quoted is None and word == _SUBST_OPEN:
+            # inside a quoted word: the command around it goes on afterwards,
+            # with the option the word may be the value of
+            outer.append((head, prefixed, shell, remote, terms.cut(), option, skip_next))
+            head, prefixed, shell, remote, option, skip_next = None, False, False, False, "", False
+            continue
+        if quoted is None and word == _SUBST_CLOSE:
+            while outer and len(outer[-1]) == 5:    # a `(` it never closed
+                outer.pop()
+            if outer:
+                head, prefixed, shell, remote, group, option, skip_next = outer.pop()
+                terms.back(group)
+            continue
         if quoted is None:
             # `;>out`: the end of a command and a redirection; `2>&1`: only the latter
             for ch in re.sub(r"&?[<>]+&?", "", word):
-                if ch == ")" and outer:     # back in `git -C $(pwd) push`
+                if ch == ")" and outer and len(outer[-1]) == 5:     # back in `git -C $(pwd) push`
                     head, prefixed, shell, remote, group = outer.pop()
                     terms.back(group)
                     option = ""
@@ -1592,7 +1665,13 @@ def test_witness(ctx: click.Context) -> None:
         _outcome(STATUS_SKIP, "skip:no-command")
         return
     command = command.replace("2>&1", "").strip()
-    if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & set(command.split()):
+    try:
+        # the arguments as the runner gets them: `"--collect-only"` is the
+        # option, `-k "not --help"` is one value; `--collect-only=…` too
+        options = {word.split("=")[0] for word in shlex.split(command)}
+    except ValueError:      # an unclosed quote: no shell ran this as written
+        options = set(_NOT_A_RUN)
+    if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & (options | set(command.split())):
         _outcome(STATUS_SKIP, "skip:not-a-test-run")
         return
     # by the tool call's id and its session: one run backs one confirmation,
@@ -1986,7 +2065,9 @@ def _mark_unindexed(session_id: str, note: Path) -> bool:
     tmp = marker.with_name(f"{marker.name}.tmp-{os.getpid()}")
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(str(note), encoding="utf-8")
+        # the note, and the database it was for: the queue is one per state
+        # directory, and another database's recap must not take the note in
+        tmp.write_text(f"{note}\n{S.default_db_path()}", encoding="utf-8")
         os.replace(tmp, marker)        # whole or not at all
         return True
     except OSError:
@@ -2031,7 +2112,12 @@ def _index_left_behind(session_id: str | None, *, limit: int) -> None:
         return              # the usual case: no such directory
     for marker in markers:
         try:
-            note = Path(marker.read_text(encoding="utf-8").strip())
+            wanted, _, base = marker.read_text(encoding="utf-8").strip().partition("\n")
+            if base.strip() and (os.path.realpath(base.strip())
+                                 != os.path.realpath(S.default_db_path())):
+                later(marker)
+                continue        # another database's note: its own recap indexes it
+            note = Path(wanted.strip())
             ours = note.name.startswith("session-") and note.suffix == ".md"
             if ours and not note.is_file():
                 if time.time() - marker.stat().st_mtime < _UNINDEXED_GRACE:

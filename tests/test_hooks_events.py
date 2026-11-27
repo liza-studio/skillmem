@@ -532,3 +532,23 @@ def test_a_lone_session_end_is_named(log, monkeypatch, tmp_path):
                     event="SessionEnd"))
     text = CliRunner().invoke(cli_main, ["hooks-status"], catch_exceptions=False).output
     assert "SessionEnd: runs=1 failed=0" in text
+
+
+def test_a_hook_runs_when_its_watchdog_thread_cannot_start(log, monkeypatch):
+    """No thread to be had is not a reason to fail the session's hook."""
+    import threading
+
+    import click
+
+    def no_threads(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Timer, "start", no_threads)
+
+    @click.command("verify-gate", cls=H.HookCommand)
+    def hook():
+        click.echo("shown")
+
+    result = CliRunner().invoke(hook, [], catch_exceptions=False)
+    assert result.exit_code == 0 and result.output == "shown\n"
+    assert [ev["status"] for ev in _events(log)] == ["ok"]

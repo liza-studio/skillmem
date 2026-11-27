@@ -227,6 +227,41 @@ def test_a_substitution_is_a_command_inside_a_command(command, groups):
     assert [g for g in terms.groups if g] == groups
 
 
+@pytest.mark.parametrize("command, groups", [
+    # what double quotes substitute is run: the words around it are not
+    ('echo "$(git push)"', [["git", "push"]]),
+    ('echo "`git push`"', [["git", "push"]]),
+    ('OUT="$(docker compose up)"', [["docker", "compose"]]),
+    ('echo "done: $((1 + 2)) $(kubectl apply -f x.yaml)"', [["kubectl", "apply"]]),
+    ('git commit -m "$(cat notes.txt)" && git push', [["git", "commit"], ["git", "push"]]),
+    # the command it stands in goes on with what it had: its option, its redirection
+    ('sh -c "docker compose up $(cat f)"', [["docker", "compose"]]),
+    ('make build > "$(mktemp)" && git push', [["make", "build"], ["mktemp"], ["git", "push"]]),
+    ('echo "$(git push" ; make build', [["git", "push"], ["make", "build"]]),
+    ('echo "$(make (build" ; git push)', [["make"], ["build"], ["git", "push"]]),
+    # a substitution before the command is not that command
+    ('OUT="$(docker compose up)" make build', [["docker", "compose"], ["make", "build"]]),
+    ('OUT=$(docker compose up) make build', [["docker", "compose"], ["make", "build"]]),
+    ("""echo "$(printf ')'; git push)" """, [["git", "push"]]),
+    # the word that ends a here-document runs nothing
+    ('cat <<"$(git push)"\ntext\n$(git push)\n', []),
+    # the text of a here-document in it is text, whatever brackets it has
+    ('git commit -m "$(cat <<\'EOF\'\nfix: two things\n1) `git push` no longer\nEOF\n)"',
+     [["git", "commit"]]),
+    ('echo "$(cat <<EOF\n:) `docker ps`\nEOF\n) $(git push)"', [["git", "push"]]),
+    # single quotes and an escaped `$` substitute nothing
+    ("echo '$(git push)'", []),
+    ('echo "\\$(git push)"', []),
+])
+def test_a_substitution_inside_double_quotes_is_a_command_too(command, groups):
+    terms = H._tool_terms("Bash", {"command": command})
+    assert [g for g in terms.groups if g] == groups
+
+
+def test_a_quoted_substitution_reaches_the_record(db, log):
+    assert "feedback-git-push" in _bash(db, 'echo "$(git push origin main)"')
+
+
 def test_the_terms_of_a_long_command_are_bounded():
     words = " ".join(f"word{chr(97 + i)}" for i in range(26))
     names = " ".join(f"name{chr(97 + i)}.py" for i in range(26))

@@ -633,3 +633,24 @@ def test_purging_the_database_takes_the_witness_with_it(memhome, monkeypatch):
     assert result.exit_code == 0, result.output
     assert [p.name for p in memhome.iterdir() if p.name.startswith("other.db")] == []
     assert S.witness_path(memhome / "memory.db").exists()
+
+
+# --- an option in quotes is still the option ------------------------------------
+
+@pytest.mark.parametrize("command", [
+    'pytest "--collect-only" -q', "pytest '--co'", 'cargo test "--no-run"',
+    "pytest --collect-only=yes", 'pytest "--help"', 'go test "-list" .', 'pytest "--co',
+])
+def test_a_quoted_option_that_runs_no_tests_is_no_run(mcp, command):
+    _run(command=command)
+    assert not S.witnessed_pass()
+    assert _reinforce(mcp)["evidence"] == "self_report"
+
+
+@pytest.mark.parametrize("command", [
+    'pytest -k "nginx" -q', "pytest tests/test_x.py --maxfail=1", 'pytest -k "not --help"',
+    "pytest -k 'reload and not --co'",
+])
+def test_quotes_and_values_elsewhere_do_not_cost_the_run(mcp, command):
+    _run(command=command)
+    assert _reinforce(mcp)["evidence"] == "test_passed"

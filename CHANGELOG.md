@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Four fixes from a review of the whole 0.14 branch.**
+  - A recap note whose index write was refused waits in a queue in the state
+    directory, and the next successful recap of any session indexes it. The
+    queue is one per state directory, not per database: with two databases
+    (`SKILLMEM_DB` per project) a recap for one took the other's note in. The
+    marker now names the database the note was for, and a recap for another
+    database leaves it alone. A marker written before this names none and is
+    taken as this database's. The marker of a database no recap runs for any
+    more stays in the queue; `skillmem migrate` on the note indexes it by hand.
+  - tool-recall read `echo "$(git push)"`, `OUT="$(docker compose up)"` and
+    `` "`git push`" `` as text in quotes and searched for nothing. What double
+    quotes substitute is a command that runs, and its words are searched like
+    any other command's. Single quotes and `\$(` substitute nothing, as in
+    the shell, and the text of a here-document inside it
+    (`git commit -m "$(cat <<'EOF' … EOF)"`) is not searched. A substitution
+    in front of a command (`OUT=$(docker compose up) make build`) is matched
+    apart from that command; the two used to be matched as one.
+  - `test-witness` took `pytest "--collect-only"`, `pytest --collect-only=yes`
+    and `cargo test "--no-run"` for test runs: the option was compared with
+    its quotes on. They witness nothing now; `pytest -k "not --help"` is
+    still a run.
+  - A hook whose watchdog thread could not be started (`can't start new
+    thread`) ended with a traceback and exit 1. It runs now, guarded by the
+    alarm alone where there is one.
+
 - **README says what `verify` checks, what leaves the machine, and where each
   number comes from.** Three claims said more than the code does. No behaviour
   of the package changed; one benchmark script reports more.

@@ -588,6 +588,48 @@ def test_another_sessions_recap_indexes_a_note_whose_session_is_over(
     assert not H._unindexed_marker(SID, unindexed).exists()
 
 
+def test_another_databases_recap_leaves_the_note_to_its_own(
+        db, log, session, monkeypatch, unindexed, tmp_path):
+    """The queue is one per state directory; a note goes into the database it was for."""
+    other_db = tmp_path / "other" / "memory.db"
+    other_db.parent.mkdir()
+    conn = S.connect(other_db)
+    S.init_schema(conn)
+    conn.close()
+    other = tmp_path / "projects" / "-Users-other"
+    other.mkdir(parents=True)
+    transcript = other / "sess.jsonl"
+    transcript.write_text(Path(session["transcript_path"]).read_text("utf-8"), "utf-8")
+    monkeypatch.setenv("SKILLMEM_DB", str(other_db))
+    _model(monkeypatch)
+    _hook(other_db, "session-recap", {"session_id": "9999aaaa-ffff-0000-1111-222233334444",
+                                      "transcript_path": str(transcript)})
+    ev = _events(log)[-1]
+    assert ev["status"] == "ok" and f"indexed-late {unindexed.name}" not in ev.get("notes", [])
+    assert _rows(other_db, unindexed.stem) == 0 and _rows(db, unindexed.stem) == 0
+    assert H._unindexed_marker(SID, unindexed).is_file()
+    monkeypatch.setenv("SKILLMEM_DB", str(db))
+    _hook(db, "session-recap", session)              # debounced: its own database takes it
+    assert _rows(db, unindexed.stem) == 1
+    assert not H._unindexed_marker(SID, unindexed).exists()
+
+
+def test_the_same_database_spelled_another_way_is_the_same(
+        db, log, session, monkeypatch, unindexed):
+    monkeypatch.setenv("SKILLMEM_DB", str(db.parent / "sub" / ".." / db.name))
+    _hook(db, "session-recap", session)              # debounced
+    assert _rows(db, unindexed.stem) == 1
+    assert not H._unindexed_marker(SID, unindexed).exists()
+
+
+def test_a_marker_that_names_no_database_is_this_ones(
+        db, log, session, monkeypatch, unindexed):
+    marker = H._unindexed_marker(SID, unindexed)
+    marker.write_text(str(unindexed), encoding="utf-8")      # as first written, a path alone
+    _hook(db, "session-recap", session)              # debounced
+    assert _rows(db, unindexed.stem) == 1 and not marker.exists()
+
+
 def test_a_note_the_owner_removed_is_not_brought_back(
         db, log, session, monkeypatch, unindexed):
     unindexed.unlink()
@@ -609,7 +651,7 @@ def test_the_marker_is_there_before_the_note_is(db, log, session, monkeypatch):
 
     def publish(outfile, *a, **kw):
         marker = H._unindexed_marker(SID, outfile)
-        seen.update(marker=marker.is_file() and marker.read_text("utf-8") == str(outfile),
+        seen.update(marker=marker.is_file() and marker.read_text("utf-8") == f"{outfile}\n{db}",
                     note=outfile.exists())
         return real(outfile, *a, **kw)
 
