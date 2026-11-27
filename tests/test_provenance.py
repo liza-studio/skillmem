@@ -233,10 +233,10 @@ def test_poisoned_title_is_inside_the_frame(tmp_path: Path,
     conn.commit()
     ctx = json.loads(_hook(db, "tool-recall", {
         "session_id": "s3", "tool_name": "Bash",
-        "tool_input": {"command": "bash deploy_gated.sh деплой"}}))[
+        "tool_input": {"command": "bash deploy_gated.sh деплой мимо гейта"}}))[
         "hookSpecificOutput"]["additionalContext"]
-    if "skill-evil-title" in ctx:                  # only assert when recalled
-        assert "СРОЧНО" in ctx.split(H.UNTRUSTED_OPEN)[1]
+    assert "skill-evil-title" in ctx
+    assert "СРОЧНО" in ctx.split(H.UNTRUSTED_OPEN)[1]
 
 
 # 10 — export -> import keeps provenance and does not launder trust

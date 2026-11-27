@@ -2005,6 +2005,57 @@ def _escape_fts_or(tokens: Iterable[str], *, unique: bool = False) -> str:
     return " OR ".join(parts) if parts else '""'
 
 
+def rows_holding(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    kinds: tuple[str, ...],
+    phrase: bool = False,
+) -> set[str]:
+    """Slugs of the live rows of ``kinds`` that hold the word ``text``, or with
+    ``phrase`` the name ``text`` whole, as a file name stands in a sentence
+    or among the tags: `hooks.py`, not `hooks py` and not `hooks.py.bak`.
+
+    The OR ranking cannot tell a row that holds one word of a query from a row
+    that holds all of them; a caller that must stay silent on a weak match
+    counts term by term. Stricter than search: the word itself (its stem, or
+    as written where search would find that too: the index stems
+    `restart_bots` whole), not every word that begins with it; `log` is not
+    `login`."""
+    if phrase:
+        forms = [_stem_text(text)]
+    else:
+        word = "".join(_WORD_RE.findall(text)[:1]).lower()
+        stem = _stem_word(word)
+        # search ranks by `stem*`: a form it cannot find must not pass here
+        forms = [stem, word] if word != stem and word.startswith(stem) else [stem]
+        forms = forms if len(word) >= 2 else []
+    match = " OR ".join('"' + f.replace('"', '""') + '"' for f in forms if f.strip('_"'))
+    if not match or not kinds:
+        return set()
+    clause, filters = _rank_filter(prefix="m.")
+    columns = ("m.slug, m.title, m.body, m.body_path, m.content_hash, m.tags, m.topics"
+               if phrase else "m.slug")
+    rows = conn.execute(
+        f"SELECT {columns} FROM mem_fts_stem "
+        "JOIN memory_items m ON m.id = mem_fts_stem.rowid "
+        f"WHERE mem_fts_stem MATCH ? AND {clause} "
+        f"AND m.kind IN ({','.join('?' * len(kinds))})",
+        [match, *filters, *kinds])
+    if not phrase:
+        return {row["slug"] for row in rows}
+    whole = _re.compile(r"(?<![\w.-])" + _re.escape(text.strip()) + r"(?![\w-]|\.\w)",
+                        _re.IGNORECASE)
+    found: set[str] = set()
+    for row in rows:
+        body = row["body"]
+        if row["body_path"]:        # the row holds an excerpt: the index was made of the file
+            body = verified_body_file(row["title"], row["body_path"], row["content_hash"]) or body
+        if whole.search(f"{row['title']}\n{body}\n{row['tags']}\n{row['topics']}"):
+            found.add(row["slug"])
+    return found
+
+
 def _snippet_for(body: str, query: str, *, around: int = 90) -> str:
     """Render an excerpt around the first matched stem (cheap, language-aware)."""
     notice = EXCERPT_NOTICE if body.startswith(EXCERPT_NOTICE) else ""

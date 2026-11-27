@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+- **tool-recall stays silent unless the call matches.** The whole command (or
+  path) was the query and the search is an OR of its words: every directory on
+  the way to a file, every flag and every `cd` was a term, one shared word was
+  a match, and a record could come back after every prompt of a session. On
+  one owner's database (252 feedback rows and skills the hook may show) all 60
+  of 60 made-up everyday calls matched something, a median of 80 records
+  each; with this change 32 of the same 60 do, a median of 4. Now:
+  - a Bash call is searched by the names of its commands and their plain
+    arguments. Directories, options, redirections, `VAR=value`, numbers,
+    hashes, comments, here-documents, names with a glob in them, quoted
+    text (several words, or an option's value: a message, a pattern, a
+    script) and the shell's own words (`cd`, `ls`, `cat`, `grep`, `sudo`,
+    ...) are left out; a quoted path or URL still gives its file name or
+    host, and a command line quoted for `ssh` or `sh -c` is read as a
+    command, and so is a `$(...)`, apart from the command it stands in.
+    What has a slash but does not start as a path (`deployment/shop-api`,
+    `feature/x`, `org/image:tag`) keeps its last part. A name with a dot in it (`hooks.py`, `api.example.org`,
+    `.env`) and a few known without one (`Dockerfile`, `Makefile`) are kept
+    whole. `Edit`, `Write` and `NotebookEdit` are searched by the file's
+    name, without its directories; the kind of operation is added to the
+    ranking query only;
+  - a record is shown when it holds one of the call's file names whole
+    (`hooks.py`, not `hooks.py.bak`; in its title, body or tags), or
+    at least `SKILLMEM_TOOL_RECALL_MIN_MATCH` (a share, default 0.6) of the
+    words of one of its commands, `a && b` being two, and never fewer than
+    two of them. A word matches as itself (by stem), not as a prefix: `git`
+    is not `github`. So a command that is one word (`docker ps`, an edited
+    `bin/deploy`) recalls nothing, and neither does a call with no terms
+    left (`skip:no-useful-terms`). `0` asks for any
+    one word. **The default is a first, cautious value, not fitted to labelled
+    calls yet**; expect it to change;
+  - one record is offered by tool-recall until recall of either kind has
+    shown it `SKILLMEM_TOOL_RECALL_SESSION_LIMIT` times in the session
+    (default 2, at least 1; auto-recall's showings count; auto-recall itself
+    is not limited). The count is kept by session id in the state directory
+    (`shown/`), so a session resumed under the same id continues it (Claude
+    Code 2.1.318 keeps the id for `--resume` and `--continue` in print mode;
+    other ways to resume were not checked). A count not added to for seven
+    days is deleted with the other session ledgers, and tool calls that run
+    at the same moment can each show a record once more: the limit is a
+    brake, not a guarantee. Within one prompt's turn a record is still shown
+    once, as before.
+  The event in `hooks.log` carries the numbers (words, file names, best share,
+  records that matched, records held back by the limit), not the command.
+  Not done: two-letter commands (`rm`, `gh`) are not terms; an option's value
+  given as a separate word is taken for an argument (after `sudo -u` too);
+  `ssh host cmd args` without quotes is one command with `ssh`; a quote
+  inside a `"$(...)"` ends the quoted text early; a file named by one letter
+  (`a.py`) is not looked for; a command with one long
+  argument (`git push origin feature-with-five-words`) asks a record for
+  most of those words; a here-document's body
+  and a redirection's target are not read even when they are the point.
+
 - **Session recap: time that fits each event, a child with no hooks, a stable
   title.** The hook cut the model's time to 35 s whatever
   `SKILLMEM_RECAP_TIMEOUT` said, and one 50 s watchdog covered both `Stop`

@@ -188,7 +188,11 @@ rendered text; an agent-controlled slug must not mark another rule seen.
 It lives in the private state directory and nowhere else: with no usable
 state directory there is no ledger, and nothing is suppressed (*r04
 review:* a fallback in the shared temp directory could be pre-created by
-anyone). An open's repairs (`_heal`) are the one change a sealed row takes
+anyone). The same holds for the session's count of showings (`shown/`),
+which keeps tool-recall from offering a record more than a set number of
+times: exact slugs of emitted rows, the private state directory only, and
+with no session id or no readable count nothing is held back. An open's
+repairs (`_heal`) are the one change a sealed row takes
 without the owner: a kind, visibility, strength or TTL no write accepts is
 moved to the nearest one it does, and an empty project, agent or session is
 stored as none, so the record's dump restores (INV-06),

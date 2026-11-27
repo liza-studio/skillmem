@@ -23,6 +23,7 @@ import functools
 from fnmatch import fnmatchcase
 import io
 import json
+import math
 import os
 import re
 import signal
@@ -380,17 +381,18 @@ def _prune_dedup_files(days: int = 7) -> None:
     """Sessions end without notice, so their ledgers pile up — one machine had
     1905 of them. Called once per session, from SessionStart."""
     cutoff = time.time() - days * 86_400
-    try:
-        for f in (_state_dir() / "injected").iterdir():
-            if f.suffix not in (".txt", ".jsonl"):
-                continue
-            try:
-                if f.stat().st_mtime < cutoff:
-                    f.unlink()
-            except OSError:
-                pass
-    except OSError:
-        pass
+    for name in ("injected", "shown"):
+        try:
+            for f in (_state_dir() / name).iterdir():
+                if f.suffix not in (".txt", ".jsonl"):
+                    continue
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
 
 def _read_seen(session_id: str) -> set[str]:
@@ -408,6 +410,48 @@ def _append_seen(session_id: str, slugs: list[str]) -> None:
         with _dedup_file(session_id).open("a", encoding="utf-8") as fh:
             for s in slugs:
                 fh.write(json.dumps(s) + "\n")
+    except Exception:
+        pass
+
+
+def _shown_file(session_id: str) -> Path:
+    """Every record recall has shown this session, one line per showing. The
+    seen ledger starts over with each prompt; this one lasts as long as the
+    session id does, so it is also what a resumed session continues from."""
+    d = _state_dir() / "shown"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d / f"{_safe_session(session_id)}.jsonl"
+
+
+def _shown_counts(session_id: str) -> dict[str, int]:
+    """slug -> times shown this session. No session id, no state dir or an
+    unreadable file: no counts, and nothing is held back."""
+    counts: dict[str, int] = {}
+    if _safe_session(session_id) == "unknown":
+        return counts
+    try:
+        lines = _shown_file(session_id).read_text(encoding="utf-8").split("\n")
+    except Exception:
+        return counts
+    for line in lines:
+        try:
+            slug = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(slug, str):
+            counts[slug] = counts.get(slug, 0) + 1
+    return counts
+
+
+def _append_shown(session_id: str, slugs: list[str]) -> None:
+    if not slugs or _safe_session(session_id) == "unknown":
+        return
+    try:
+        with _shown_file(session_id).open("a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(s) + "\n" for s in slugs))
     except Exception:
         pass
 
@@ -690,6 +734,7 @@ def _recall_sections(
     budget: int | None = None,
     emitted_slugs: list[str] | None = None,
     errors: list[str] | None = None,
+    only: set[str] | None = None,
 ) -> str:
     """Shared composer for auto-recall / tool-recall: feedback + skills sections.
 
@@ -697,15 +742,20 @@ def _recall_sections(
     one framed as data (INV-07). ``budget`` is enforced here, section by
     section, never by slicing the finished text (which could cut the frame's
     closing marker), and ``emitted_slugs`` lists only what was emitted.
+    ``only`` names the records the caller found relevant: no other is shown.
     """
     # Each side of the trust boundary is retrieved with its own limit, and the
     # approval test, what the session already saw and min_strength are asked
     # inside the ranking (storage._keep_visible), before the limit is taken.
+    def _wanted(meta: dict[str, Any]) -> bool:
+        slug = meta.get("slug")
+        return slug not in seen and (only is None or slug in only)
+
     def _approved(meta: dict[str, Any]) -> bool:
-        return meta.get("trusted_at") is not None and meta.get("slug") not in seen
+        return meta.get("trusted_at") is not None and _wanted(meta)
 
     def _unapproved(meta: dict[str, Any]) -> bool:
-        return meta.get("trusted_at") is None and meta.get("slug") not in seen
+        return meta.get("trusted_at") is None and _wanted(meta)
 
     def _strong(meta: dict[str, Any]) -> bool:
         return (meta.get("strength") or 0.0) >= min_strength
@@ -1071,6 +1121,7 @@ def auto_recall(ctx: click.Context) -> None:
         emitted_slugs=slugs,
     )
     _append_seen(session_id, slugs)
+    _append_shown(session_id, slugs)
     _recall_outcome(context, errors, prompt_chars=len(prompt), n=len(slugs),
                     slugs=list(slugs), chars=len(context))
     if not context.strip():
@@ -1082,10 +1133,343 @@ def auto_recall(ctx: click.Context) -> None:
 # PreToolUse: tool-recall
 # --------------------------------------------------------------------------- #
 
+# What a tool call is about, as search terms. The whole command used to be the
+# query: every directory of a path, every flag and every `cd` became a term,
+# any one of them was a match (the search is an OR), so nearly every call was
+# given something. Now a call is searched by the words that say what it does
+# and the names of the files it touches, and a record is shown only when
+# enough of that is in it.
+TOOL_RECALL_MAX_TERMS = 12
+TOOL_RECALL_MAX_FILES = 4
+# A record is shown when it holds a file name of the call whole (`hooks.py`),
+# or this share of the words of one of its commands (`a && b` is two),
+# SKILLMEM_TOOL_RECALL_MIN_MATCH, and never fewer than two of them: a command
+# that is one word recalls nothing. 0 = any one word is enough. A first,
+# cautious value: not fitted to labelled calls yet.
+TOOL_RECALL_MIN_MATCH = 0.6
+# How often one record may be shown in a session by recall of either kind
+# before tool-recall stops offering it, SKILLMEM_TOOL_RECALL_SESSION_LIMIT.
+TOOL_RECALL_SESSION_LIMIT = 2
+
+# Words of a shell line that say nothing about the task: the shell's own, the
+# tools that only move around or print, interpreters, and the pieces of
+# addresses.
+_TOOL_NOISE = frozenset("""
+    cd ls ll cat echo printf head tail less more grep egrep fgrep rg find sed awk
+    xargs wc sort uniq cut tee true false test then else elif done for while
+    until case esac function export set unset source alias sudo env time
+    timeout nohup nice exec eval command builtin watch bash zsh fish python
+    python3 node mkdir rmdir pushd popd touch pwd which whereis type sleep wait
+    read local return exit run null dev tmp usr bin etc var home opt root www
+    http https localhost stdin stdout stderr and not the with from into all
+""".split())
+# they run the command that follows them
+_SHELL_PREFIX = frozenset({"sudo", "env", "time", "timeout", "nohup", "nice", "xargs",
+                           "exec", "command", "builtin", "watch", "then", "do",
+                           "else", "elif", "if", "while", "until"})
+# a quoted argument of these is a command line itself: after `-c` for a
+# shell, anywhere but after an option for the others
+_RUNS_A_STRING = frozenset({"bash", "sh", "zsh", "su"})
+_RUNS_ANY_STRING = frozenset({"ssh", "eval"})
+# files known by a name without a dot
+_BARE_FILE_NAMES = frozenset({"dockerfile", "makefile", "jenkinsfile", "procfile", "gemfile",
+                              "rakefile", "vagrantfile", "caddyfile", "brewfile", "justfile"})
+_DOTFILE = re.compile(r"\.[A-Za-z][\w.-]*")
+# noise as a command, a word as an argument: `npm test`, `kubectl set image`
+_NOISE_AS_COMMAND_ONLY = frozenset({"test", "set", "find", "watch", "type", "time", "read",
+                                    "wait", "source", "sort", "cut", "head", "tail",
+                                    "run", "exec", "env", "export"})
+# their arguments are directories
+_TAKES_DIRS = frozenset({"cd", "pushd", "mkdir", "rmdir", "ls"})
+# their arguments are text and patterns; a file among them is still a file
+_TAKES_TEXT = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk"})
+_SHELL_PUNCT = ";|&()<>\n"
+_FILE_NAME = re.compile(r"(.*[^\W\d_].*)\.([A-Za-z][A-Za-z0-9]{0,9})")
+_FILE_OPERATION = {"Edit": ("edit",), "Write": ("write",), "NotebookEdit": ("notebook", "edit")}
+
+
+def _env_share(name: str, default: float) -> float:
+    try:
+        value = float(os.environ[name])
+    except (KeyError, ValueError, TypeError):
+        return default
+    return value if 0.0 <= value <= 1.0 else default      # nan fails both
+
+
+class _Terms:
+    """The terms of one tool call. A record is matched on words, command by
+    command (``groups``; ``core`` is all of them, once), and on ``files``,
+    names that must stand whole in it: `hooks.py`, `api.example.org`,
+    `Dockerfile`, `.env`. ``context`` (the kind of file operation) only orders
+    the records that matched."""
+
+    def __init__(self) -> None:
+        self.core: list[str] = []
+        self.groups: list[list[str]] = [[]]
+        self.files: list[str] = []
+        self.context: list[str] = []
+        self._stems: dict[str, str] = {}
+        self._at = 0                # the group being filled
+
+    @staticmethod
+    def _useful(word: str, argument: bool = False) -> list[str]:
+        out = []
+        for token in re.findall(r"[^\W_]+", word):
+            token = token.lower()
+            stem = S._stem_word(token)
+            if not (len(token) < 3 or token.isdigit()
+                    or (token in _TOOL_NOISE
+                        and not (argument and token in _NOISE_AS_COMMAND_ONLY))
+                    or _STOPWORDS.fullmatch(token) or _STOPWORDS.fullmatch(stem)
+                    # a commit, a container id, a piece of a uuid
+                    or (re.fullmatch(r"[0-9a-f]{6,}", token) and re.search(r"\d", token))
+                    or len(stem) < 2):      # `aws` is a word though its stem is `aw`
+                out.append(token)
+        return out
+
+    def cut(self) -> int:
+        """The next words belong to another command. Returns the group that
+        was being filled, for `back` after a `$(...)` in the middle of one."""
+        was = self._at
+        if self.groups[-1]:
+            self.groups.append([])
+        self._at = len(self.groups) - 1
+        return was
+
+    def back(self, group: int) -> None:
+        self._at = group
+
+    def word(self, word: str, argument: bool = False) -> None:
+        for token in self._useful(word, argument):
+            stem = S._stem_word(token)
+            if stem not in self._stems:
+                if len(self.core) >= TOOL_RECALL_MAX_TERMS:
+                    continue
+                self._stems[stem] = token
+                self.core.append(token)
+            if self._stems[stem] not in self.groups[self._at]:
+                self.groups[self._at].append(self._stems[stem])
+
+    def name(self, word: str, argument: bool = False, literal: bool = False) -> None:
+        """A word, or a name: one with a dot in it (`hooks.py`,
+        `api.example.org`, `.env`) or a file known without one (`Dockerfile`)."""
+        if len(word) > 100 or (not literal and re.search(r"[*?\[\]{}]", word)):
+            return          # a blob; a pattern (`nginx*`, `hooks*.py`) names no one thing
+        named = _FILE_NAME.fullmatch(word)
+        if not (named or _DOTFILE.fullmatch(word) or word.lower() in _BARE_FILE_NAMES):
+            # `deploy`, `config`: as a file's name still one common word
+            return self.word(word, argument)
+        # Whole, the name is its own evidence: `CLAUDE.md`, `test.py` and
+        # `db.py` are names though `claude`, `test` and `db` are no words here.
+        key = "." + word.lower()
+        base = re.sub(r"[\W_]", "", named.group(1) if named else word)
+        if (key in self._stems or len(self.files) >= TOOL_RECALL_MAX_FILES
+                or len(base) < 2 or not re.search(r"[^\W\d_]", base)):
+            return          # `a.py`: nothing that names a file
+        self._stems[key] = word
+        self.files.append(word)
+
+
+def _shell_words(text: str) -> list[tuple[str, bool | None]]:
+    """The words of a shell line, each with whether any of it was quoted, and
+    its operators (`;`, `|`, `>`, a line break, ...) with None. Comments and
+    the bodies of here-documents are left out: they are not the command.
+
+    Not `shlex`: it forgets what was quoted, and a quoted argument is a
+    message or a pattern where a bare one is a subcommand or a file."""
+    out: list[tuple[str, bool | None]] = []
+    buf: list[str] = []
+    in_word = quoted = False
+    wants_delimiter = tabbed = False    # the word after `<<` names where the body ends
+    bodies: list[tuple[str, bool]] = []     # here-documents that start after this line
+    i, n = 0, len(text)
+
+    def flush() -> None:
+        nonlocal in_word, quoted, wants_delimiter
+        if in_word:
+            word = "".join(buf)
+            if wants_delimiter:
+                bodies.append((word, tabbed))
+                wants_delimiter = False
+            else:
+                out.append((word, quoted))
+        buf.clear()
+        in_word = quoted = False
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if text[i + 1:i + 2] != "\n":           # a continued line is one line
+                buf.append(text[i + 1:i + 2])
+                in_word = True
+            i += 2
+        elif ch in "'\"":
+            j = i + 1
+            while j < n and text[j] != ch:
+                j += 2 if ch == '"' and text[j] == "\\" else 1
+            inner = text[i + 1:j]                   # unclosed: the rest of the text
+            # what `sh -c "…"` hands on has its \" and \\ already read
+            buf.append(re.sub(r'\\(["\\$`])', r"\1", inner) if ch == '"' else inner)
+            in_word = quoted = True
+            i = j + 1
+        elif ch == "#" and not in_word:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch in " \t\r":
+            flush()
+            i += 1
+        elif ch == "\n":
+            flush()
+            out.append(("\n", None))
+            i += 1
+            for delimiter, tabs in bodies:
+                while i < n:
+                    end = text.find("\n", i)
+                    end = n if end < 0 else end
+                    line = text[i:end].rstrip("\r")
+                    i = min(end + 1, n)
+                    if (line.lstrip("\t") if tabs else line) == delimiter:
+                        break
+            bodies.clear()
+        elif ch in _SHELL_PUNCT:
+            flush()
+            j = i
+            while j < n and text[j] in _SHELL_PUNCT and text[j] != "\n":
+                j += 1
+            out.append((text[i:j], None))
+            wants_delimiter = text[i:j].endswith("<<") and not text[i:j].endswith("<<<")
+            tabbed = wants_delimiter and text[j:j + 1] == "-"      # `<<-`: tabs before the end
+            i = j + tabbed
+        else:
+            buf.append(ch)
+            in_word = True
+            i += 1
+    flush()
+    return out
+
+
+def _bash_terms(command: str, terms: _Terms, depth: int = 0) -> None:
+    head: str | None = None     # the command of the simple command being read
+    prefixed = False            # after `sudo`, `timeout`: their own options come first
+    shell = remote = False      # a `sh` or an `ssh` was seen: a quoted word may be a command
+    option = ""                 # the option right before this word
+    skip_next = False           # the target of a redirection
+    outer: list[tuple[Any, ...]] = []       # the commands a `(` interrupted
+    for word, quoted in _shell_words(command):
+        if quoted is None:
+            # `;>out`: the end of a command and a redirection; `2>&1`: only the latter
+            for ch in re.sub(r"&?[<>]+&?", "", word):
+                if ch == ")" and outer:     # back in `git -C $(pwd) push`
+                    head, prefixed, shell, remote, group = outer.pop()
+                    terms.back(group)
+                    option = ""
+                    continue
+                state = (head, prefixed, shell, remote)
+                head, prefixed, shell, remote, option = None, False, False, False, ""
+                group = terms.cut()
+                if ch == "(" and len(outer) < 8:
+                    outer.append((*state, group))
+            # `<(sort a.txt)` redirects nothing: it is a command
+            skip_next = ("<" in word or ">" in word) and not word.endswith("(")
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        word = word.strip("`")
+        after, option = option, ""
+        runs = quoted and depth < 2 and (
+            (shell and re.fullmatch(r"-\w*c", after) is not None) or (remote and not after))
+        if not word or (len(word) > 200 and not runs):
+            continue
+        if head is None:
+            if re.match(r"[A-Za-z_]\w*\+?=", word):     # VAR=value before the command
+                continue
+            if prefixed and (word.startswith("-") or word[0].isdigit()):
+                continue
+            name = re.split(r"[\\/]", word)[-1].lower()
+            if re.search(r"\s", name):
+                continue
+            if word.startswith("$"):        # "$EDITOR" x.py: a command, not a word
+                head = "$"
+                continue
+            if name in _SHELL_PREFIX:
+                prefixed = True
+                continue
+            head = name
+            shell, remote = name in _RUNS_A_STRING, name in _RUNS_ANY_STRING
+            terms.name(name)                # a command keeps its name, not its directory
+            continue
+        if runs:
+            terms.cut()
+            _bash_terms(word, terms, depth + 1)     # the command line handed to a shell
+            terms.cut()
+            continue
+        spaced = re.search(r"\s", word) is not None
+        rooted = re.match(r"[/~.$]|[A-Za-z]:[\\/]", word) is not None
+        address = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://([^/?#\s]*)", word)
+        if quoted:
+            if word.startswith("-") and not spaced:     # bash "-c" "…"
+                option = word
+                continue
+            # An option's value, or words: a message, a pattern, a script.
+            # A path or an address is one wherever it stands, and so is a
+            # bare `"hooks.py"` that is no option's value.
+            if (after or spaced) and not address and not (
+                    rooted and re.search(r"[\\/]", word)):
+                continue
+        elif word.startswith(("-", "+")):           # options
+            option = word
+            continue
+        elif word.lower() in _RUNS_A_STRING:        # docker exec app sh -c "…"
+            shell = True
+        if head in _TAKES_DIRS:
+            continue
+        if address:
+            terms.name(address.group(1).rsplit("@", 1)[-1].split(":")[0], True)
+            continue
+        word = re.sub(r"(::.*|(:\d+)+)$", "", word)     # pytest file.py::test, app.py:42
+        host, colon, path = word.partition(":")
+        if colon and path[:1] in ("/", "~") and not re.search(r"[\\/\s]", host):
+            terms.name(host.rsplit("@", 1)[-1], True)       # scp: user@host:/path
+            word = path
+        if re.search(r"[\\/]", word) or word.startswith("~"):
+            # A path: the directories go, a file's name stays. What does not
+            # start as a path (`deployment/shop-api`, `feature/nginx-reload`,
+            # `org/image:tag`) may be no path at all: its last part stays.
+            word = re.split(r"[\\/]", word)[-1]
+            if rooted or spaced:
+                if not (_FILE_NAME.fullmatch(word) or _DOTFILE.fullmatch(word)
+                        or word.lower() in _BARE_FILE_NAMES):
+                    continue
+            else:
+                word = word.split(":")[0]
+        elif word.startswith("$") or (head in _TAKES_TEXT and not _FILE_NAME.fullmatch(word)):
+            continue
+        elif "@" in word[1:]:
+            word = word.rsplit("@", 1)[-1]          # ssh user@host: the host
+        terms.name(word, True)
+
+
+def _tool_terms(tool_name: str, tool_input: dict[str, Any]) -> _Terms | None:
+    """The search terms of a tool call; None for a tool that gets no recall."""
+    terms = _Terms()
+    if tool_name == "Bash":
+        _bash_terms(str(tool_input.get("command") or "")[:4000], terms)
+    elif tool_name in _FILE_OPERATION:
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        # a path, not a pattern: `[slug].tsx` is the file's name
+        terms.name(re.split(r"[\\/]", path[-400:].rstrip("\\/"))[-1], literal=True)
+        if terms.files or terms.core:
+            terms.context.extend(_FILE_OPERATION[tool_name])
+    else:
+        return None
+    return terms
+
+
 @hook_group.command("tool-recall")
 @click.pass_context
 def tool_recall(ctx: click.Context) -> None:
-    """Skills/feedback matched on the tool input (Bash: command, Edit/Write: file_path)."""
+    """Skills/feedback matched on the tool input (Bash: command, Edit/Write: file name)."""
     data = _read_input()
     tool_name = str(data.get("tool_name") or "")
     session_id = str(data.get("session_id") or "unknown")
@@ -1094,43 +1478,70 @@ def tool_recall(ctx: click.Context) -> None:
         _outcome(STATUS_SKIP, "skip:no-tool-input")
         return
 
-    if tool_name == "Bash":
-        query = str(tool_input.get("command") or "")[:200]
-    elif tool_name in ("Edit", "Write", "NotebookEdit"):
-        query = str(tool_input.get("file_path")
-                    or tool_input.get("notebook_path") or "")[:200]
-    else:
+    terms = _tool_terms(tool_name, tool_input)
+    if terms is None:
         _outcome(STATUS_SKIP, "skip:other-tool", tool=tool_name[:40])
         return
-    if len(query) < 5:
-        _outcome(STATUS_SKIP, "skip:short-query", tool=tool_name[:40])
+    if not terms.core and not terms.files:
+        _outcome(STATUS_SKIP, "skip:no-useful-terms", tool=tool_name[:40])
         return
-    query = _clean_query(query)
+    min_match = _env_share("SKILLMEM_TOOL_RECALL_MIN_MATCH", TOOL_RECALL_MIN_MATCH)
+    session_limit = _env_int("SKILLMEM_TOOL_RECALL_SESSION_LIMIT",
+                             TOOL_RECALL_SESSION_LIMIT, 1, 1000)
 
     # Lexical only: loading the embedding model costs ~1.2 s on EVERY tool call,
     # and a shell command or a path is a lexical query anyway. MEM_SEMANTIC=1 restores it.
     prev = os.environ.get("MEM_SEMANTIC")
     os.environ.setdefault("MEM_SEMANTIC", "0")
+    slugs: list[str] = []
+    errors: list[str] = []
+    context = ""
+    detail: dict[str, Any] = {"tool": tool_name[:40], "min_match": min_match}
     try:
         conn = _connect(ctx)
-        seen = _read_seen(session_id)
-        slugs: list[str] = []
-        errors: list[str] = []
-        context = _recall_sections(
-            conn, query, seen=seen, errors=errors,
-            skills_limit=2, fb_limit=2, body_chars=250,
-            fb_header="### Rules/warnings from feedback:",
-            skills_header="### Similar past tasks (skills):",
-            min_strength=0.3,
-            budget=1000,
-            emitted_slugs=slugs,
-        )
+        kinds = ("feedback", "skill")
+        words: dict[str, set[str]] = {}     # slug -> the call's words it holds
+        named: set[str] = set()         # the records that hold a file name of the call
+        try:
+            for word in terms.core:
+                for slug in S.rows_holding(conn, word, kinds=kinds):
+                    words.setdefault(slug, set()).add(word)
+            for name in terms.files:
+                named |= S.rows_holding(conn, name, kinds=kinds, phrase=True)
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+            words, named = {}, set()
+        # Enough of the words of one command, and never one word alone: one
+        # shared word is what an unrelated record has in common with anything.
+        relevant, best = set(named), 0.0
+        for group in filter(None, terms.groups):
+            need = max(math.ceil(min_match * len(group) - 1e-9), 2) if min_match > 0 else 1
+            for slug, has in words.items():
+                n = len(has.intersection(group))
+                best = max(best, n / len(group))
+                if n >= need:
+                    relevant.add(slug)
+        held = {slug for slug, n in _shown_counts(session_id).items() if n >= session_limit}
+        detail.update(terms=len(terms.core), files=len(terms.files), named=len(named),
+                      best=round(best, 2), relevant=len(relevant), held=len(relevant & held))
+        if relevant - held:
+            # the search ranks them; it finds a record by any word of the query
+            context = _recall_sections(
+                conn, " ".join(terms.core + terms.files + terms.context),
+                seen=_read_seen(session_id) | held, errors=errors, only=relevant,
+                skills_limit=2, fb_limit=2, body_chars=250,
+                fb_header="### Rules/warnings from feedback:",
+                skills_header="### Similar past tasks (skills):",
+                min_strength=0.3,
+                budget=1000,
+                emitted_slugs=slugs,
+            )
     finally:
         if prev is None:
             os.environ.pop("MEM_SEMANTIC", None)
     _append_seen(session_id, slugs)
-    _recall_outcome(context, errors, tool=tool_name[:40], n=len(slugs),
-                    slugs=list(slugs), chars=len(context))
+    _append_shown(session_id, slugs)
+    _recall_outcome(context, errors, n=len(slugs), slugs=list(slugs), chars=len(context), **detail)
     if not context.strip():
         return
     _emit("PreToolUse", f"🔧 Tool-recall (context for {tool_name}):\n{context}")
