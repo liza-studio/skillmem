@@ -22,6 +22,9 @@ def _seed(conn) -> None:
         S.upsert(conn, S.MemoryItem(slug=slug, kind=kind, title=title, body=body,
                                     origin="owner"))
         owner_trusts(conn, slug, trusted=True)
+    # a rule's text is briefed only when the rule is pinned
+    conn.execute("UPDATE memory_items SET pinned = 1 WHERE kind = 'feedback'")
+    conn.commit()
 
 
 def test_briefing_empty_db(conn):
@@ -45,7 +48,8 @@ def test_briefing_respects_token_budget(conn):
     _seed(conn)
     brief = S.briefing(conn, budget_tokens=1)
     assert brief["sections"] == []
-    assert brief["omitted"] == 2  # both default-kind rows skipped
+    assert brief["omitted"] == 1  # the user row; the pinned rule is named, not counted
+    assert brief["pinned_cut"] == ["feedback-no-guessing"]
     assert brief["approx_tokens"] == 0
 
 

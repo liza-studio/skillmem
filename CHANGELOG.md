@@ -2,13 +2,47 @@
 
 ## Unreleased
 
-- **The session briefing carries approved rules with their text.** A pilot of
+- **The session briefing gives the text of pinned rules only.** Two series of
+  24 tasks on one database of 107 rules. With every recent rule's text in the
+  briefing (the entry below) the rule one task needed arrived, and so did 36
+  rules no task had asked for; the agent applied two of them out of place
+  (a line about refunds in a cash report, a rule about letters to the bank in
+  the notes of a meeting), and the score did not move. Memory helped where it
+  found what a task needed and failed on rules that must hold whatever the
+  task is; which rules those are is the owner's to say.
+  - `skillmem inject` gives a `feedback` record only when it is pinned
+    (`skillmem pin <slug>`, `mem_pin`): its text and the day it last changed,
+    most recently changed first, while `--budget` lasts. A rule that is not
+    pinned is not listed, by text or by title; one line says how many more
+    approved rules are in memory and that a search finds them.
+  - A pinned rule that does not fit is not dropped in silence: the briefing
+    names the pinned rules it does not give in full and tells the agent to
+    read each before acting and to tell the owner once, and `skillmem doctor`
+    has a `briefing` section (`pinned_rules`, `pinned_in_full`,
+    `pinned_not_in_full`, `rules_by_search`, a `warning` when something is
+    cut). `doctor` computes it for `inject` with the arguments `init`
+    installs; a hook edited by hand to another `--budget` or `--types` may
+    differ.
+  - `--rules all`, or `SKILLMEM_BRIEFING_RULES=all` for a hook already
+    installed, gives every approved rule as the entry below describes. The
+    option wins over the variable; a value that is neither `pinned` nor `all`
+    is the default.
+  - **This changes what an upgraded install hands over.** A database with no
+    pinned rule gets a briefing with no rule in it and the line that counts
+    them: before 0.14 it was 30 titles. Pin what must always arrive. Only the
+    owner changes the pin of an approved rule (it is their record), so this
+    is done in a terminal, not by the agent.
+  - In the JSON: `rules` (the mode), `rules_by_search` and `pinned_cut`; a
+    pinned rule that is cut is not counted in `omitted`.
+
+- **With `--rules all` the session briefing carries every approved rule with
+  its text.** Not the default: see the entry above. A pilot of
   24 tasks found approved rules that no hook gave the agent in any run: the
   briefing was 30 titles a kind, the newest by `updated_at`, whatever the
   budget (all 107 rules' titles would have taken 6,601 of its 8,000
   characters), and it did not say that 77 more existed. A title also left out
   what the rule asked for when that was in its body.
-  - `skillmem inject` prints a `feedback` record with its text: pinned records
+  - `skillmem inject --rules all` prints a `feedback` record with its text: pinned records
     first, then the most recently changed, while `--budget` lasts. Each rule
     is decided in its turn: its text if that fits in what is left, else its
     title, else it is counted (`omitted`), and the briefing tells the agent to

@@ -263,7 +263,8 @@ def test_a_hook_answers_the_same_on_a_non_utf8_stdout(hook, hook_env):
     seed = ("from skillmem import storage as S\nS.owner_present = lambda: True\n"
             "c = S.connect(); S.init_schema(c)\n"
             "S.upsert(c, S.MemoryItem(slug='fb-rule', kind='feedback', origin='owner', "
-            "title='Всегда запускай тесты ✅', body='run the deployment tests'), surface='cli')\n")
+            "title='Всегда запускай тесты ✅', body='run the deployment tests'), surface='cli')\n"
+            "S.set_pinned(c, 'fb-rule', True); c.commit()\n")    # the briefing gives pinned rules
     subprocess.run([PYTHON, "-P", "-c", seed], env=hook_env, check=True, timeout=10)
     payload = json.dumps({"prompt": "run the deployment tests", "session_id": "enc",
                           "tool_name": "Bash", "tool_input": {"command": "run deployment tests"},

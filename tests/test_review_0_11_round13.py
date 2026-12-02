@@ -113,7 +113,7 @@ def test_owner_terminal_update_preserves_the_supplied_approval(home, monkeypatch
     # The write from a terminal is the approval — the row keeps it.
     assert row["trusted_at"] is not None
     assert row["trusted_by"] == "cli-tty"
-    brief = S.briefing(conn, kinds=["feedback"])
+    brief = S.briefing(conn, kinds=["feedback"], rules="all")
     assert not brief.get("awaiting_reapproval"), brief
     # The section carries the owner's rule.
     slugs = [it["slug"] for sec in brief["sections"] for it in sec["items"]]

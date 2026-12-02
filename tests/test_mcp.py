@@ -519,6 +519,8 @@ def test_the_briefing_names_the_owner_rules_an_agent_rewrote(mcp):
                                 body="deploy only through the gate, never by hand",
                                 origin="owner"))
     owner_trusts(conn, "gate-rule", trusted=True)
+    conn.execute("UPDATE memory_items SET pinned = 1 WHERE slug = 'gate-rule'")
+    conn.commit()                 # the briefing gives the pinned rules
     assert any(e["slug"] == "gate-rule"
                for sec in S.briefing(conn)["sections"] for e in sec["items"])
     err = _payload(mcp._tool_update({"slug": "gate-rule",

@@ -92,7 +92,8 @@ def test_a_timestamp_that_is_not_a_time_costs_the_date_not_the_rule(db):
     conn.commit()
     conn.close()
     assert "- [svodka-v-rublyah] Сводка продаж: суммы в рублях целиком" in _auto_recall(db)
-    out = CliRunner().invoke(cli_main, ["--db", str(db), "inject"], catch_exceptions=False).output
+    out = CliRunner().invoke(cli_main, ["--db", str(db), "inject", "--rules", "all"],
+                             catch_exceptions=False).output
     assert "- [svodka-v-rublyah] Сводка продаж: суммы в рублях целиком" in out
 
 

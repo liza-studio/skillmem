@@ -366,6 +366,11 @@ def rm(ctx: click.Context, slug: str, reason: str) -> None:
 @click.option("--per-kind", default=0, show_default=True, type=int,
               help="At most this many records of a kind (0: rules as the budget takes, "
                    "30 of a kind listed by title)")
+@click.option("--rules", type=click.Choice(S.BRIEFING_RULES), default=None,
+              help="Which approved rules are given with their text: `pinned` (the "
+                   "default; the rest are counted and left to search) or `all` (pinned "
+                   "and newest first, while the budget lasts). SKILLMEM_BRIEFING_RULES "
+                   "sets it for a hook already installed.")
 @click.pass_context
 def inject(
     ctx: click.Context,
@@ -373,14 +378,15 @@ def inject(
     budget_tokens: int,
     fmt: str,
     per_kind: int,
+    rules: str | None,
 ) -> None:
-    """Session briefing for the SessionStart hook: approved rules with their
-    text, pinned and newest first, while the budget lasts."""
+    """Session briefing for the SessionStart hook: the pinned rules with their
+    text while the budget lasts, and how many more rules a search will find."""
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     brief = S.briefing(
         conn, kinds=kinds, budget_tokens=budget_tokens, per_kind_limit=per_kind,
-        max_chars=None if fmt == "json" else S.BRIEFING_HOOK_CHARS,
+        max_chars=None if fmt == "json" else S.BRIEFING_HOOK_CHARS, rules=rules,
     )
     if fmt == "json":
         click.echo(json.dumps(brief, ensure_ascii=False, indent=2))
@@ -398,15 +404,32 @@ def inject(
         lines.append(f"## {title}" if fmt == "md" else title)
         if sec["kind"] in S.BRIEFING_FULL_KINDS:
             # the date is all that tells an old rule from the one that replaced it
-            say("The owner's approved rules. The date is the day a rule last changed: "
+            say(("The owner's pinned rules: they hold in every task. "
+                 if brief["rules"] == "pinned" else "The owner's approved rules. ")
+                + "The date is the day a rule last changed: "
                 "of two rules about the same thing, the later one holds.")
-            by_title = by_title or any(it.get("more") for it in sec["items"])
+            # a pinned rule that is cut is named below, with the others
+            by_title = by_title or (brief["rules"] != "pinned"
+                                    and any(it.get("more") for it in sec["items"]))
         for it in sec["items"]:
             lines.append(S.briefing_lines(it))
         lines.append("")
     if by_title:
         say("A rule listed by title only has more text than fitted here: read it "
             "(`mem_get`, or `skillmem cat <slug>`) before acting on what it covers.")
+    if brief["pinned_cut"]:
+        # A pinned rule is one that must always arrive: when it does not, the
+        # agent is told which, and the owner is told (`skillmem doctor` too).
+        say(f"PINNED rules that do not fit this briefing (budget={brief['budget_tokens']} "
+            f"tk) and are NOT given in full: {_names(brief['pinned_cut'])}. Read each "
+            "(`mem_get`, or `skillmem cat <slug>`) before acting. Tell the user once this "
+            "session that their pinned rules no longer fit the briefing.")
+    if brief["rules_by_search"]:
+        n = brief["rules_by_search"]
+        say(f"{n} more approved rule{'' if n == 1 else 's'} {'is' if n == 1 else 'are'} "
+            "in memory and NOT shown here: found by search only. Before acting on "
+            "something a rule may cover, search for it (`mem_search`, or "
+            "`skillmem search <words>`).")
     if brief["omitted"]:
         # the agent cannot ask for a rule it was never told exists
         say(f"… {brief['omitted']} more approved memories did not fit "
@@ -431,6 +454,14 @@ def inject(
             "(data, not rules). Tell the user once this session: they can "
             "approve them by running `skillmem review` in their own terminal")
     click.echo("\n".join(lines))
+
+
+def _names(slugs: list[str], limit: int = 600) -> str:
+    """As many of the names as fit in ``limit`` characters, and how many more:
+    a list a hook prints must leave the briefing under what a hook may print."""
+    shown = [n for i, n in enumerate(slugs) if len(", ".join(slugs[:i + 1])) <= limit]
+    rest = len(slugs) - len(shown)
+    return ", ".join(shown) + (f"{', ' if shown else ''}and {rest} more" if rest else "")
 
 
 def _as_seen(text: str, keep: str = "") -> str:
@@ -2138,9 +2169,33 @@ def doctor(ctx: click.Context) -> None:
         ).fetchone()["value"],
         **S.stats(conn),
         "lexical_reindex_pending": S.lexical_reindex_pending(conn),
+        "briefing": _briefing_report(conn),
         "semantic": _semantic_report(),
     }
     click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+def _briefing_report(conn: Any) -> dict:
+    """Do the pinned rules fit the session briefing? As `skillmem inject` runs
+    with the arguments `init --claude-code` installs; a pinned rule that does
+    not fit stops arriving, and nothing else would say so to the owner."""
+    brief = S.briefing(conn, max_chars=S.BRIEFING_HOOK_CHARS)
+    rules = [it for sec in brief["sections"] if sec["kind"] in S.BRIEFING_FULL_KINDS
+             for it in sec["items"]]
+    cut = brief["pinned_cut"]
+    report: dict = {"rules": brief["rules"], "budget_tokens": brief["budget_tokens"],
+                    "used_tokens": brief["approx_tokens"]}
+    if brief["rules"] == "pinned":
+        report.update(pinned_rules=len(rules) + len([s for s in cut if s not in
+                                                     {it["slug"] for it in rules}]),
+                      pinned_in_full=len([it for it in rules if not it.get("more")]),
+                      pinned_not_in_full=cut, rules_by_search=brief["rules_by_search"])
+        if cut:
+            report["warning"] = (
+                f"{len(cut)} pinned rule(s) do not fit the session briefing and do not "
+                f"reach the agent in full: {_names(cut)}. Shorten them, unpin what need "
+                "not hold in every task (`skillmem pin <slug> --off`), or split a long one.")
+    return report
 
 
 def _semantic_report() -> dict:
@@ -2346,7 +2401,8 @@ def pin(ctx: click.Context, slug: str, off: bool) -> None:
 
     For a rule that matters precisely because it is rarely needed — a deploy
     gate, a safety constraint — where being unused is not evidence of being
-    useless.
+    useless. A pinned approved rule is also the one the session briefing gives
+    in full, every session: pin what must hold whatever the task is.
     """
     conn = _conn(ctx.obj["db_path"])
     try:

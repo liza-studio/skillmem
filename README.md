@@ -219,7 +219,7 @@ Claude Code mechanism and do not run in the chat app.
 | `mem_learn` | Record an after-action skill (trigger / steps / outcome / lessons) |
 | `mem_recall` | Find relevant skills for a task, strength-weighted; refreshes recency |
 | `mem_reinforce` | Record how a skill turned out; only outside evidence moves strength |
-| `mem_pin` | Exempt a skill from decay and archiving (and undo it); only the owner changes the pin of their own record |
+| `mem_pin` | Exempt a record from decay and archiving (and undo it); a pinned approved rule is also the one the session briefing gives in full. Only the owner changes the pin of their own record, which every approved rule is |
 
 ## Skill packs
 
@@ -249,7 +249,7 @@ rules you wrote yourself.
 | Event | Hook | What it injects |
 | --- | --- | --- |
 | SessionStart | `mcp-guard` | Warns when configured MCP servers are missing vs a baseline |
-| SessionStart | `inject` | Briefing of your **approved** `user`/`feedback` memories. A rule (`feedback`) comes with its text and the day the record last changed: pinned rules first (`skillmem pin`), then the most recently changed, while the budget lasts (`--budget`, default 2000 tokens counted as 8,000 characters; more than that a hook cannot deliver, Claude Code replaces a hook's output over 10,000 characters with a short preview). A rule whose text does not fit in what is left is listed by title (always so for a rule past 8 KB); what does not fit even so is counted, and the agent is told to search for it. So with more rules than the budget holds, the rest reach the agent only through `auto-recall` and its own searches: pin the ones that must always arrive. `user` memories are listed by title, 30 at most. Unapproved ones are reported as a count, not shown |
+| SessionStart | `inject` | Briefing of your **approved** `user`/`feedback` memories. Of the rules (`feedback`) only the **pinned** ones are given (`skillmem pin <slug>`): each with its text and the day the record last changed, most recently changed first, while the budget lasts (`--budget`, default 2000 tokens counted as 8,000 characters; more than that a hook cannot deliver, Claude Code replaces a hook's output over 10,000 characters with a short preview). Pin the rules that must hold in every task, whatever it is about. The other rules are not listed, by text or by title: one line says how many more there are and that a search finds them, which is `auto-recall` and the agent's own searches. A pinned rule that does not fit is named in the briefing as not given in full, and `skillmem doctor` lists it under `briefing.pinned_not_in_full` (for `inject` as `init` installs it). `--rules all`, or `SKILLMEM_BRIEFING_RULES=all` in Claude Code's environment, gives every approved rule, pinned and newest first, while the budget lasts; in a pilot that delivered the rule a task needed and, beside it, rules the task did not ask for, which the agent applied out of place. `user` memories are listed by title, 30 at most. Unapproved ones are reported as a count, not shown |
 | SessionStart | `session-history` | Recaps of the last 3 sessions in this project |
 | UserPromptSubmit | `verify-gate` | "Search before you claim" reminder on time-sensitive prompts (bilingual EN/RU triggers) |
 | UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt (up to 3 rules and 2 skills in about 1,500 characters; an approved rule's line carries the day the record last changed); a prompt that is only Claude Code's own task notifications or subagent reports is skipped |

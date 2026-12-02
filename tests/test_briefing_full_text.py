@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
 from click.testing import CliRunner
 
 from skillmem import storage as S
@@ -18,6 +19,14 @@ from tests import as_owner, owner_trusts
 
 DAY = 86400
 T0 = 1_780_000_000
+
+
+@pytest.fixture(autouse=True)
+def _every_rule(monkeypatch):
+    """This file is the briefing of every approved rule, which is now asked
+    for (`--rules all`, SKILLMEM_BRIEFING_RULES=all): by default only the
+    pinned rules are given, see test_briefing_pinned_only.py."""
+    monkeypatch.setenv("SKILLMEM_BRIEFING_RULES", "all")
 
 
 def _rule(conn, slug, *, title=None, body="do it this way", updated=T0, kind="feedback",

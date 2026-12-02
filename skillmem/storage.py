@@ -2455,6 +2455,21 @@ def briefing_lines(entry: dict[str, Any]) -> str:
 # the rules, and without it a long list of titles would leave the rules nothing
 _BRIEFING_TITLE_ROWS = 30
 _BRIEFING_MIN_LINE = len("- [a] b\n")
+# Which rules the briefing gives: "pinned" — the text of the rules the owner
+# pinned, the rest counted and left to search; "all" — every approved rule,
+# pinned and newest first, while the budget lasts. Two series of 24 tasks: the
+# second delivered the rule a task needed and, beside it, rules the task did
+# not ask for, and the agent applied those out of place. SKILLMEM_BRIEFING_RULES.
+BRIEFING_RULES = ("pinned", "all")
+
+
+def briefing_rules(value: str | None = None) -> str:
+    """The mode asked for, else the environment's, else "pinned"."""
+    for given in (value, os.environ.get("SKILLMEM_BRIEFING_RULES")):
+        mode = (given or "").strip().lower()
+        if mode in BRIEFING_RULES:
+            return mode
+    return BRIEFING_RULES[0]
 
 
 def briefing(
@@ -2464,6 +2479,7 @@ def briefing(
     budget_tokens: int = 2000,
     per_kind_limit: int | None = None,
     max_chars: int | None = None,
+    rules: str | None = None,
 ) -> dict[str, Any]:
     """Return the session briefing under a token budget.
 
@@ -2474,6 +2490,12 @@ def briefing(
     is left is listed by title and marked ``more``; one whose title does not
     fit either is counted in ``omitted``. Each record is decided in its turn,
     so a later rule's text never takes the room of an earlier rule's title.
+
+    ``rules`` (``briefing_rules``): by default only the pinned rules are
+    given. An approved rule that is not pinned gives neither text nor title
+    and is counted in ``rules_by_search``; a pinned rule whose text is not
+    here (a title stands for it, or nothing does) is named in ``pinned_cut``
+    and is not counted in ``omitted``. "all" gives every approved rule.
 
     For rules the cut is the budget: it used to be 30 rows a kind whatever the
     budget, with the rows past it not counted. ``per_kind_limit`` limits the
@@ -2490,6 +2512,9 @@ def briefing(
     used = 0
     omitted = 0
     unapproved = 0
+    mode = briefing_rules(rules)
+    rules_by_search = 0
+    pinned_cut: list[str] = []
 
     kinds = list(dict.fromkeys(kinds))    # `--types feedback,feedback` printed every rule twice
     ordered = [k for k in _INJECT_KIND_ORDER if k in kinds] + [
@@ -2498,11 +2523,16 @@ def briefing(
 
     for kind in ordered:
         full = kind in BRIEFING_FULL_KINDS
+        pinned_only = full and mode == "pinned"
         limit = (per_kind_limit if per_kind_limit and per_kind_limit > 0
                  else -1 if full else _BRIEFING_TITLE_ROWS)
         # approved records only: the briefing has no room for a frame (INV-07)
         approved = ("FROM memory_items WHERE kind = ? AND deleted_at IS NULL "
                     "AND trusted_at IS NOT NULL AND lifecycle != 'archived'")
+        if pinned_only:
+            rules_by_search += conn.execute(
+                f"SELECT COUNT(*) {approved} AND pinned = 0", (kind,)).fetchone()[0]
+            approved += " AND pinned = 1"
         # The order is taken over narrow rows, and a text is read after it,
         # one rule at a time, only where it may be printed: not for a kind
         # listed by title, not when the row holds an excerpt of a file, not
@@ -2517,11 +2547,17 @@ def briefing(
             "CASE WHEN body_path IS NULL AND typeof(body) = 'text' "
             "THEN length(body) END AS chars "
             f"{approved} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?",
-            (kind, limit),
+            # every pinned rule is walked: the ones a limit cuts are named too
+            (kind, -1 if pinned_only else limit),
         )
         entries: list[dict[str, Any]] = []
+        unlisted = 0
         for r in rows:
             left = char_budget - used
+            if pinned_only and (left < _BRIEFING_MIN_LINE or 0 <= limit <= len(entries)):
+                pinned_cut.append(r["slug"])
+                unlisted += 1
+                continue
             if left < _BRIEFING_MIN_LINE:
                 break                                 # not one more line fits
             entry: dict[str, Any] = {"slug": r["slug"], "title": r["title"]}
@@ -2546,15 +2582,20 @@ def briefing(
             else:
                 cost = len(briefing_lines(entry)) + 1
                 if cost > left:
+                    if pinned_only:
+                        pinned_cut.append(r["slug"])
+                        unlisted += 1
                     continue                          # counted below; a shorter one may fit
                 if full and r["has_text"]:
                     entry["more"] = True              # a title standing for a text
+                    if pinned_only:
+                        pinned_cut.append(r["slug"])
             entries.append(entry)
             used += cost
         rows.close()
         total = conn.execute(f"SELECT COUNT(*) {approved}", (kind,)).fetchone()[0]
         # two statements: a record deleted between them must not make this negative
-        omitted += max(0, total - len(entries))
+        omitted += max(0, total - len(entries) - unlisted)
         unapproved += conn.execute(
             "SELECT COUNT(*) FROM memory_items WHERE kind = ? AND deleted_at IS NULL "
             "AND lifecycle != 'archived' AND trusted_at IS NULL", (kind,),
@@ -2578,6 +2619,9 @@ def briefing(
         "awaiting_reapproval": revoked,
         "omitted": omitted,
         "budget_tokens": char_budget // _CHARS_PER_TOKEN,
+        "rules": mode,
+        "rules_by_search": rules_by_search,
+        "pinned_cut": pinned_cut,
     }
 
 

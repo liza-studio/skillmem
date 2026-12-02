@@ -403,6 +403,10 @@ def test_the_hook_list_is_the_one_claude_code_is_given():
 
 def test_inject_shows_nothing_in_the_recaps_child(db, log):
     args = ["--db", str(db), "inject", "--types", "user,feedback", "--budget", "2000"]
+    conn = S.connect(db)
+    conn.execute("UPDATE memory_items SET pinned = 1")    # briefed with its text
+    conn.commit()
+    conn.close()
     shown = CliRunner().invoke(cli_main, args, catch_exceptions=False)
     assert "deploy_gated" in shown.output
     child = CliRunner().invoke(cli_main, args, env={H.RECAP_CHILD_ENV: "1"},
