@@ -43,6 +43,13 @@
     listed by title. The order is taken without the texts, and a text is
     read only when its length is within what is left of the budget.
 
+- **An approved rule shown by `auto-recall` or `tool-recall` carries its
+  date.** The line was slug, title and text; it is now
+  `- [slug] (2026-11-10) title`, the day the record last changed. A skill's
+  line and a line inside the untrusted frame are unchanged. Each hook's budget
+  grows by the dates it can hold (39 characters for `auto-recall`, 26 for
+  `tool-recall`), so the date costs no record.
+
 - **Four fixes from a review of the whole 0.14 branch.**
   - A recap note whose index write was refused waits in a queue in the state
     directory, and the next successful recap of any session indexes it. The

@@ -25,8 +25,8 @@ from tests.test_recall_budget import _in_order_reference, _trusted
 
 # The two shipped parameter sets (hooks.auto_recall / hooks.tool_recall).
 PARAMS = {
-    "auto-recall": dict(budget=1500, fb_limit=3, skills_limit=2, body_chars=400),
-    "tool-recall": dict(budget=1000, fb_limit=2, skills_limit=2, body_chars=250),
+    "auto-recall": dict(budget=1500 + 3 * H._DAY_CHARS, fb_limit=3, skills_limit=2, body_chars=400),
+    "tool-recall": dict(budget=1000 + 2 * H._DAY_CHARS, fb_limit=2, skills_limit=2, body_chars=250),
 }
 FB_HEADER = "### Relevant feedback:"
 SK_HEADER = "### Relevant skills (how this was done before):"
@@ -139,9 +139,12 @@ def test_composer_properties_with_unapproved_rows(hook: str, memhome: Path) -> N
                                   auto_reinforce=False, visible=ok)
         conn.close()
 
+        def day(r):     # a rule's line carries the day it last changed
+            return f" ({S.day_of(r['updated_at'])})" if r["kind"] == "feedback" else ""
+
         def lines(rows):
             return "\n".join(
-                f"- [{r['slug']}] {H._one_line(r.get('title', ''), 200)}\n"
+                f"- [{r['slug']}]{day(r)} {H._one_line(r.get('title', ''), 200)}\n"
                 f"  {H._one_line(r.get('body', ''), p['body_chars'])}" for r in rows)
         floor = _in_order_reference([(FB_HEADER, cand_fb), (SK_HEADER, cand_sk)],
                                     p["budget"], lines)

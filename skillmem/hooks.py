@@ -713,6 +713,12 @@ def plan_budget(
     return [(h, k) for h, k, _r in best if k]
 
 
+# An approved rule's line carries its date, and the budgets below were set for
+# lines without one: each grows by the dates it can hold (one a rule, up to
+# the hook's limit of rules), so the date costs no record.
+_DAY_CHARS = len(" (2026-01-01)")
+
+
 def _recall_outcome(context: str, errors: list[str], **detail: Any) -> None:
     """Nothing to show because nothing matched is `empty`; nothing to show
     because the search itself failed is a hook that stopped working."""
@@ -823,9 +829,18 @@ def _recall_sections(
     # the unapproved side shares ONE budget of rows, not one per kind
     untrusted = untrusted[:max(fb_limit, skills_limit)]
 
+    def _day(r: dict[str, Any]) -> str:
+        # A rule's line says when the rule last changed: the briefing tells
+        # the agent that of two rules about the same thing the later holds,
+        # and an old rule found alone looked as current as any.
+        day = S.day_of(r.get("updated_at")) if r.get("kind") == "feedback" else ""
+        return f" ({day})" if day else ""
+
     def _lines(rows: list[dict[str, Any]], *, with_origin: bool = False) -> str:
+        # no date inside the frame: what is framed is data, not a rule that
+        # holds or yields to another, and the budget grew for the rules only
         return "\n".join(
-            f"- [{r['slug']}]{' ' + _provenance(r) if with_origin else ''} "
+            f"- [{r['slug']}]{' ' + _provenance(r) if with_origin else _day(r)} "
             f"{_one_line(r.get('title', ''), 200)}\n"
             f"  {_one_line(r.get('body', ''), body_chars)}"
             for r in rows
@@ -1121,7 +1136,7 @@ def auto_recall(ctx: click.Context) -> None:
         skills_limit=2, fb_limit=3, body_chars=400,
         fb_header="### Relevant feedback:",
         skills_header="### Relevant skills (how this was done before):",
-        budget=1500,
+        budget=1500 + 3 * _DAY_CHARS,
         emitted_slugs=slugs,
     )
     _append_seen(session_id, slugs)
@@ -1606,7 +1621,7 @@ def tool_recall(ctx: click.Context) -> None:
                 fb_header="### Rules/warnings from feedback:",
                 skills_header="### Similar past tasks (skills):",
                 min_strength=0.3,
-                budget=1000,
+                budget=1000 + 2 * _DAY_CHARS,
                 emitted_slugs=slugs,
             )
     finally:
