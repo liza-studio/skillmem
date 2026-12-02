@@ -249,7 +249,7 @@ rules you wrote yourself.
 | Event | Hook | What it injects |
 | --- | --- | --- |
 | SessionStart | `mcp-guard` | Warns when configured MCP servers are missing vs a baseline |
-| SessionStart | `inject` | Compact title-only briefing of your **approved** `user`/`feedback` memories; unapproved ones are reported as a count, not shown |
+| SessionStart | `inject` | Briefing of your **approved** `user`/`feedback` memories. A rule (`feedback`) comes with its text and the day the record last changed: pinned rules first (`skillmem pin`), then the most recently changed, while the budget lasts (`--budget`, default 2000 tokens counted as 8,000 characters; more than that a hook cannot deliver, Claude Code replaces a hook's output over 10,000 characters with a short preview). A rule whose text does not fit in what is left is listed by title (always so for a rule past 8 KB); what does not fit even so is counted, and the agent is told to search for it. So with more rules than the budget holds, the rest reach the agent only through `auto-recall` and its own searches: pin the ones that must always arrive. `user` memories are listed by title, 30 at most. Unapproved ones are reported as a count, not shown |
 | SessionStart | `session-history` | Recaps of the last 3 sessions in this project |
 | UserPromptSubmit | `verify-gate` | "Search before you claim" reminder on time-sensitive prompts (bilingual EN/RU triggers) |
 | UserPromptSubmit | `auto-recall` | Relevant feedback + skills matched against the prompt; a prompt that is only Claude Code's own task notifications or subagent reports is skipped |

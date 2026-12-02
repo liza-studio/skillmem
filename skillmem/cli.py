@@ -357,11 +357,15 @@ def rm(ctx: click.Context, slug: str, reason: str) -> None:
 @click.option("--types", default="user,feedback",
               help="Comma-separated kinds to inject (default: user,feedback)")
 @click.option("--budget", "budget_tokens", default=2000, show_default=True,
-              type=int, help="Approximate token budget")
+              type=int, help="Approximate token budget (4 characters a token). The md and "
+                             "text formats stop at 2000: Claude Code cuts a hook's output "
+                             "over 10,000 characters down to a preview")
 @click.option("--format", "fmt",
               type=click.Choice(["text", "md", "json"]), default="md",
               show_default=True)
-@click.option("--per-kind", default=30, show_default=True, type=int)
+@click.option("--per-kind", default=0, show_default=True, type=int,
+              help="At most this many records of a kind (0: rules as the budget takes, "
+                   "30 of a kind listed by title)")
 @click.pass_context
 def inject(
     ctx: click.Context,
@@ -370,11 +374,13 @@ def inject(
     fmt: str,
     per_kind: int,
 ) -> None:
-    """Compact title-only briefing for SessionStart hook."""
+    """Session briefing for the SessionStart hook: approved rules with their
+    text, pinned and newest first, while the budget lasts."""
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     brief = S.briefing(
         conn, kinds=kinds, budget_tokens=budget_tokens, per_kind_limit=per_kind,
+        max_chars=None if fmt == "json" else S.BRIEFING_HOOK_CHARS,
     )
     if fmt == "json":
         click.echo(json.dumps(brief, ensure_ascii=False, indent=2))
@@ -382,27 +388,48 @@ def inject(
     lines: list[str] = []
     if fmt == "md":
         lines.append("# skillmem briefing\n")
+
+    def say(note: str) -> None:
+        lines.append(f"_{note}_" if fmt == "md" else note)
+
+    by_title = False
     for sec in brief["sections"]:
         title = sec["kind"].upper()
         lines.append(f"## {title}" if fmt == "md" else title)
+        if sec["kind"] in S.BRIEFING_FULL_KINDS:
+            # the date is all that tells an old rule from the one that replaced it
+            say("The owner's approved rules. The date is the day a rule last changed: "
+                "of two rules about the same thing, the later one holds.")
+            by_title = by_title or any(it.get("more") for it in sec["items"])
         for it in sec["items"]:
-            lines.append(f"- [{it['slug']}] {it['title']}")
+            lines.append(S.briefing_lines(it))
         lines.append("")
+    if by_title:
+        say("A rule listed by title only has more text than fitted here: read it "
+            "(`mem_get`, or `skillmem cat <slug>`) before acting on what it covers.")
     if brief["omitted"]:
-        suffix = f"({brief['omitted']} omitted, budget={brief['budget_tokens']} tk)"
-        lines.append(f"_… {suffix}_" if fmt == "md" else suffix)
+        # the agent cannot ask for a rule it was never told exists
+        say(f"… {brief['omitted']} more approved memories did not fit "
+            f"(omitted, budget={brief['budget_tokens']} tk) and are NOT shown here. "
+            "They are found by search: before acting on something a rule may cover, "
+            "search for it (`mem_search`, or `skillmem search <words>`).")
     if brief.get("awaiting_reapproval"):
-        slugs = ", ".join(brief["awaiting_reapproval"])   # names, never unapproved text
-        note = (f"YOUR OWN rules, rewritten since you approved them, are NOT shown: "
-                f"{slugs} — review with `skillmem cat <slug>`, then "
-                f"`skillmem trust <slug>`")
-        lines.append(f"_{note}_" if fmt == "md" else note)
+        # names, never unapproved text; and no more of them than leaves the
+        # whole briefing under what a hook may print
+        names = brief["awaiting_reapproval"]
+        shown = [n for i, n in enumerate(names) if len(", ".join(names[:i + 1])) <= 600]
+        slugs = ", ".join(shown) + (
+            f"{', ' if shown else ''}and at least {len(names) - len(shown)} more "
+            "(`skillmem review`)"
+            if len(shown) < len(names) else "")
+        say(f"YOUR OWN rules, rewritten since you approved them, are NOT shown: "
+            f"{slugs} — review with `skillmem cat <slug>`, then "
+            f"`skillmem trust <slug>`")
     if brief.get("unapproved"):     # a count: an unapproved title needs a frame
         # The agent reads this, the owner does not: say so, or nobody ever runs it.
-        note = (f"{brief['unapproved']} unapproved memories are NOT shown here "
-                "(data, not rules). Tell the user once this session: they can "
-                "approve them by running `skillmem review` in their own terminal")
-        lines.append(f"_{note}_" if fmt == "md" else note)
+        say(f"{brief['unapproved']} unapproved memories are NOT shown here "
+            "(data, not rules). Tell the user once this session: they can "
+            "approve them by running `skillmem review` in their own terminal")
     click.echo("\n".join(lines))
 
 

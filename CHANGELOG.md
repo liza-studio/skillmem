@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- **The session briefing carries approved rules with their text.** A pilot of
+  24 tasks found approved rules that no hook gave the agent in any run: the
+  briefing was 30 titles a kind, the newest by `updated_at`, whatever the
+  budget (all 107 rules' titles would have taken 6,601 of its 8,000
+  characters), and it did not say that 77 more existed. A title also left out
+  what the rule asked for when that was in its body.
+  - `skillmem inject` prints a `feedback` record with its text: pinned records
+    first, then the most recently changed, while `--budget` lasts. Each rule
+    is decided in its turn: its text if that fits in what is left, else its
+    title, else it is counted (`omitted`), and the briefing tells the agent to
+    search for what was left out and to read a rule listed by title before
+    acting on it. A rule past 8 KB (its body is kept in a file) is always a
+    title. `user` records are listed by title, 30 at most, as before; the
+    ones past 30 are counted now.
+  - For rules the cut is the budget. `--per-kind` is 0 by default and limits
+    every kind when given; what it cuts is counted as omitted. An explicit
+    `--per-kind 0` used to print no record at all; it is the default now.
+  - Each rule's line carries the day the record last changed, and the
+    briefing says that of two rules about the same thing the later one holds.
+    Which rules are about the same thing is left to the reader: nothing in
+    the database links a rule to the one it replaced. The day is `updated_at`,
+    which a change of tags moves as well as a change of text.
+  - The `md` and `text` formats stop at 8,000 characters of records whatever
+    `--budget` says: Claude Code (measured on 2.1.318) replaces a hook's
+    output over 10,000 characters with a 2 KB preview and a file path. The
+    The limit is in characters, not bytes (9,541 characters of Cyrillic
+    arrived whole); characters outside the basic plane were not measured. The
+    list of rules awaiting re-approval names what fits in 600 characters.
+    `--format json` keeps the budget it is given.
+  - What this does not do: with more rules than 8,000 characters hold, the
+    rest still arrive only when a search finds them. On the pilot's database
+    40 of 107 rules fit; on a database of long rules it is a handful, where
+    30 titles used to be listed. Pin the rules that must always arrive.
+  - In the JSON a listed rule has `updated`, `body` when its text is given
+    and `more` when a title stands for a text; `budget_tokens` is the budget
+    applied.
+  - A title of several lines is printed on one, a kind named twice in
+    `--types` is printed once, and a rule whose stored text is not UTF-8 is
+    listed by title. The order is taken without the texts, and a text is
+    read only when its length is within what is left of the budget.
+
 - **Four fixes from a review of the whole 0.14 branch.**
   - A recap note whose index write was refused waits in a queue in the state
     directory, and the next successful recap of any session indexes it. The

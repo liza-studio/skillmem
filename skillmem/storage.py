@@ -2420,6 +2420,41 @@ def find_conflicts(
 
 _CHARS_PER_TOKEN = 4  # GPT-ish heuristic; we don't ship a tokenizer
 _INJECT_KIND_ORDER = ["user", "feedback", "reference", "project", "note", "document"]
+# Kinds whose text is the instruction: a rule's title alone says a rule exists,
+# not what it asks ("check anything that changes first" — and name the source
+# and the date, said the body).
+BRIEFING_FULL_KINDS = ("feedback",)
+# Claude Code (measured on 2.1.318) replaces a hook's output over 10,000
+# characters with a 2 KB preview and a file path. Characters, not bytes: 9,541
+# of Cyrillic (14.5 KB) arrived whole, 10,549 did not; characters outside the
+# basic plane were not measured and may count as two. A briefing printed for
+# a hook keeps its records under this, and the notes around them fit above it.
+BRIEFING_HOOK_CHARS = 8000
+
+
+def day_of(timestamp: Any) -> str:
+    """The local day of a stored timestamp, as a rule's line shows it; empty
+    for a value that is not a time (a damaged row must not stop a hook)."""
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(timestamp)) if timestamp else ""
+    except (OverflowError, OSError, TypeError, ValueError):
+        return ""
+
+
+def briefing_lines(entry: dict[str, Any]) -> str:
+    """One briefing entry as it is printed, and as the budget counts it: the
+    title on one line, then the rule's text indented under it, blank lines
+    dropped."""
+    day = f" ({entry['updated']})" if entry.get("updated") else ""
+    lines = [f"- [{entry['slug']}]{day} {' '.join(str(entry['title']).split())}"]
+    lines += ["  " + ln.rstrip() for ln in entry.get("body", "").splitlines() if ln.strip()]
+    return "\n".join(lines)
+
+
+# kinds listed by title keep the row limit they had: `user` is printed before
+# the rules, and without it a long list of titles would leave the rules nothing
+_BRIEFING_TITLE_ROWS = 30
+_BRIEFING_MIN_LINE = len("- [a] b\n")
 
 
 def briefing(
@@ -2427,54 +2462,103 @@ def briefing(
     *,
     kinds: list[str] | None = None,
     budget_tokens: int = 2000,
-    per_kind_limit: int = 30,
+    per_kind_limit: int | None = None,
+    max_chars: int | None = None,
 ) -> dict[str, Any]:
-    """Return a compact title-only briefing under a token budget.
+    """Return the session briefing under a token budget.
 
-    Format suited for a SessionStart hook: one line per memory, ordered by
-    kind (user first, then feedback, then reference, ...). When the budget is
-    hit we stop and report how many were omitted.
+    Format suited for a SessionStart hook, ordered by kind (user first, then
+    feedback, then reference, ...). Within a kind the pinned records go first,
+    then the most recently changed. A rule (``BRIEFING_FULL_KINDS``) is given
+    with its text while the budget lasts; one whose text does not fit in what
+    is left is listed by title and marked ``more``; one whose title does not
+    fit either is counted in ``omitted``. Each record is decided in its turn,
+    so a later rule's text never takes the room of an earlier rule's title.
+
+    For rules the cut is the budget: it used to be 30 rows a kind whatever the
+    budget, with the rows past it not counted. ``per_kind_limit`` limits the
+    rows of every kind when given; without it the kinds listed by title keep
+    30. What either limit cuts is counted in ``omitted`` too.
+    ``max_chars`` caps the budget in characters, for an output a hook prints.
     """
     # as _valid_kind normalises: `inject --types Feedback` found nothing
     kinds = [_re.sub(r"\s+", " ", k.strip().lower()) for k in kinds or ["user", "feedback"]]
-    char_budget = budget_tokens * _CHARS_PER_TOKEN
+    char_budget = max(0, budget_tokens) * _CHARS_PER_TOKEN
+    if max_chars is not None:
+        char_budget = min(char_budget, max_chars)
     sections: list[dict[str, Any]] = []
     used = 0
     omitted = 0
     unapproved = 0
 
+    kinds = list(dict.fromkeys(kinds))    # `--types feedback,feedback` printed every rule twice
     ordered = [k for k in _INJECT_KIND_ORDER if k in kinds] + [
         k for k in kinds if k not in _INJECT_KIND_ORDER
     ]
 
     for kind in ordered:
-        # approved titles only: the briefing has no room for a frame (INV-07)
+        full = kind in BRIEFING_FULL_KINDS
+        limit = (per_kind_limit if per_kind_limit and per_kind_limit > 0
+                 else -1 if full else _BRIEFING_TITLE_ROWS)
+        # approved records only: the briefing has no room for a frame (INV-07)
+        approved = ("FROM memory_items WHERE kind = ? AND deleted_at IS NULL "
+                    "AND trusted_at IS NOT NULL AND lifecycle != 'archived'")
+        # The order is taken over narrow rows, and a text is read after it,
+        # one rule at a time, only where it may be printed: not for a kind
+        # listed by title, not when the row holds an excerpt of a file, not
+        # when it is longer than what is left of the budget. (Sorted together
+        # with the texts, every approved rule's text was read for a briefing
+        # of a few.) The length compared is the stored one; the printed one
+        # drops blank lines, so a text of mostly blank lines may get a title.
         rows = conn.execute(
-            """
-            SELECT slug, title, updated_at FROM memory_items
-            WHERE kind = ? AND deleted_at IS NULL AND trusted_at IS NOT NULL
-              AND lifecycle != 'archived'
-            ORDER BY updated_at DESC LIMIT ?
-            """,
-            (kind, per_kind_limit),
-        ).fetchall()
+            "SELECT id, slug, title, updated_at, "
+            "body_path IS NOT NULL "
+            "OR length(trim(body, char(32, 9, 10, 13))) > 0 AS has_text, "
+            "CASE WHEN body_path IS NULL AND typeof(body) = 'text' "
+            "THEN length(body) END AS chars "
+            f"{approved} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?",
+            (kind, limit),
+        )
+        entries: list[dict[str, Any]] = []
+        for r in rows:
+            left = char_budget - used
+            if left < _BRIEFING_MIN_LINE:
+                break                                 # not one more line fits
+            entry: dict[str, Any] = {"slug": r["slug"], "title": r["title"]}
+            if full:
+                entry["updated"] = day_of(r["updated_at"])
+            text = ""
+            if full and r["chars"] and r["chars"] <= left:
+                # read under the same test of approval as the row was (INV-04),
+                # as bytes: a text that is not UTF-8 costs its rule the text,
+                # read as text it raised and cost the session the briefing
+                raw = conn.execute(
+                    f"SELECT CAST(body AS BLOB) {approved} AND id = ? "
+                    "AND body_path IS NULL AND typeof(body) = 'text'",
+                    (kind, r["id"])).fetchone()
+                try:
+                    text = raw[0].decode("utf-8").strip() if raw and raw[0] else ""
+                except UnicodeDecodeError:
+                    text = ""
+            cost = len(briefing_lines({**entry, "body": text})) + 1
+            if text and cost <= left:
+                entry["body"] = text
+            else:
+                cost = len(briefing_lines(entry)) + 1
+                if cost > left:
+                    continue                          # counted below; a shorter one may fit
+                if full and r["has_text"]:
+                    entry["more"] = True              # a title standing for a text
+            entries.append(entry)
+            used += cost
+        rows.close()
+        total = conn.execute(f"SELECT COUNT(*) {approved}", (kind,)).fetchone()[0]
+        # two statements: a record deleted between them must not make this negative
+        omitted += max(0, total - len(entries))
         unapproved += conn.execute(
             "SELECT COUNT(*) FROM memory_items WHERE kind = ? AND deleted_at IS NULL "
             "AND lifecycle != 'archived' AND trusted_at IS NULL", (kind,),
         ).fetchone()[0]
-        if not rows:
-            continue
-
-        entries: list[dict[str, Any]] = []
-        for r in rows:
-            line = f"- [{r['slug']}] {r['title']}"
-            cost = len(line) + 1
-            if used + cost > char_budget:
-                omitted += 1
-                continue
-            entries.append({"slug": r["slug"], "title": r["title"]})
-            used += cost
-
         if entries:
             sections.append({"kind": kind, "items": entries})
 
@@ -2493,7 +2577,7 @@ def briefing(
         "unapproved": unapproved,
         "awaiting_reapproval": revoked,
         "omitted": omitted,
-        "budget_tokens": budget_tokens,
+        "budget_tokens": char_budget // _CHARS_PER_TOKEN,
     }
 
 
