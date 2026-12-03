@@ -2199,6 +2199,56 @@ def _vector_ids(
     return [ids[int(i)] for i in order if float(sims[int(i)]) >= _MIN_COSINE]
 
 
+def query_cosines(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    kinds: tuple[str, ...],
+) -> dict[str, float] | None:
+    """How close ``query`` is to each live row of ``kinds``: slug -> cosine,
+    for the rows that have an embedding of the model's width. ``None`` when
+    the query cannot be embedded (no model, MEM_SEMANTIC=0, inside a caller's
+    transaction): there is no measure then, which is not "far from all".
+
+    The fused ranking (RRF) has an order and no scale: its first place looks
+    the same whether the record answers the prompt or merely shares a word
+    with it. A caller that must stay silent on a weak match asks here."""
+    from . import embed as _embed
+
+    if conn.in_transaction or not kinds:
+        return None
+    qb = _embed.pack_query(query)
+    if qb is None:
+        return None
+    try:
+        import numpy as np
+    except Exception:
+        return None
+    clause, params = _rank_filter()
+    rows = conn.execute(
+        "SELECT slug, embedding FROM memory_items WHERE embedding IS NOT NULL "
+        f"AND {clause} AND kind IN ({','.join('?' * len(kinds))})",
+        [*params, *kinds]).fetchall()
+    q = np.frombuffer(qb, dtype="float32")
+    return {r["slug"]: float(np.frombuffer(r["embedding"], dtype="float32") @ q)
+            for r in rows if len(r["embedding"]) == len(qb)}
+
+
+def word_shares(conn: sqlite3.Connection, query: str, slugs: Iterable[str]) -> dict[str, float]:
+    """The share of the query's distinct words (stems of three letters and
+    more) that each of the records ``slugs`` holds in its lexical index:
+    title, text, tags and topics. Empty for a query with no such word."""
+    stems = {s for s in map(_stem_word, _WORD_RE.findall(query)) if len(s) >= 3}
+    slugs = list(dict.fromkeys(slugs))
+    if not stems or not slugs:
+        return {}
+    rows = conn.execute(
+        "SELECT slug, stemmed FROM memory_items "
+        f"WHERE slug IN ({','.join('?' * len(slugs))})", slugs).fetchall()
+    return {r["slug"]: len(stems.intersection((r["stemmed"] or "").split())) / len(stems)
+            for r in rows}
+
+
 def _keep_visible(
     conn: sqlite3.Connection,
     ids: list[int],

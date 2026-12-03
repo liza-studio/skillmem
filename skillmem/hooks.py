@@ -745,6 +745,8 @@ def _recall_sections(
     emitted_slugs: list[str] | None = None,
     errors: list[str] | None = None,
     only: set[str] | None = None,
+    weak: Callable[[list[str]], set[str]] | None = None,
+    dropped: list[str] | None = None,
 ) -> str:
     """Shared composer for auto-recall / tool-recall: feedback + skills sections.
 
@@ -753,6 +755,9 @@ def _recall_sections(
     section, never by slicing the finished text (which could cut the frame's
     closing marker), and ``emitted_slugs`` lists only what was emitted.
     ``only`` names the records the caller found relevant: no other is shown.
+    ``weak`` is asked which of the records the ranking picked are too far
+    from the query to show: those are taken out (and listed in ``dropped``),
+    and nothing ranked lower takes their place.
     """
     # Each side of the trust boundary is retrieved with its own limit, and the
     # approval test, what the session already saw and min_strength are asked
@@ -828,6 +833,14 @@ def _recall_sections(
     trusted_skills = trusted_skills[:skills_limit]
     # the unapproved side shares ONE budget of rows, not one per kind
     untrusted = untrusted[:max(fb_limit, skills_limit)]
+    if weak is not None:
+        picked = [r["slug"] for rows in (trusted_fb, trusted_skills, untrusted) for r in rows]
+        out = weak(picked) if picked else set()
+        if dropped is not None:
+            dropped.extend(slug for slug in picked if slug in out)
+        trusted_fb, trusted_skills, untrusted = (
+            [r for r in rows if r["slug"] not in out]
+            for rows in (trusted_fb, trusted_skills, untrusted))
 
     def _day(r: dict[str, Any]) -> str:
         # A rule's line says when the rule last changed: the briefing tells
@@ -1097,10 +1110,41 @@ def _service_message(prompt: str) -> bool:
                             and b.count(_TASK_NOTE_OPEN) == 1 for b in blocks)
 
 
+# auto-recall used to show whatever the ranking put first: five records in
+# 126 runs of 144 of a pilot, whatever was found. A record is shown now when
+# it is close to the prompt by either measure:
+#   - the cosine of the prompt and the record is at least
+#     SKILLMEM_AUTO_RECALL_MIN_COSINE, or
+#   - the record holds at least SKILLMEM_AUTO_RECALL_MIN_WORDS of the prompt's
+#     distinct words (stems of three letters and more).
+# Either one set to 0 shows everything, as before. Without an embedding model
+# there is no cosine and the hook works as before, saying so in its log line
+# (`relevance`): the share of words alone falls with the length of the prompt.
+# A record that has no embedding is not judged.
+#
+# Both values come from the pilot's synthetic database (107 rules, 42 skills,
+# short Russian texts) and 56 prompts labelled before any score was computed.
+# 0.51 is the cosine with the best F1 over the records the hook showed for
+# half of the prompts. Alone it takes out 16 of the 34 records labelled
+# relevant, and it cannot see jargon: "deploy only through deploy_gated.sh"
+# scores 0.11 against a prompt that asks how to deploy a hotfix. Hence the
+# words: 0.20 is the largest share that keeps 13 of the 14 relevant records
+# of the same half. Together, over all 56 prompts: 110 records shown instead
+# of 278, 31 of the 34 relevant ones among them, five records at once for 3
+# prompts instead of 54, and 12 of the 27 prompts with nothing relevant get
+# nothing (before: none). The second value was
+# chosen after both halves had been looked at, so these numbers are a
+# description, not a test; a database of other texts may want other values,
+# and the log line carries the closest cosine of each call (`best`) and how
+# many records were taken out (`weak`) to choose them by.
+AUTO_RECALL_MIN_COSINE = 0.51
+AUTO_RECALL_MIN_WORDS = 0.20
+
+
 @hook_group.command("auto-recall")
 @click.pass_context
 def auto_recall(ctx: click.Context) -> None:
-    """Top feedback+skills for the prompt text → additionalContext (~1500 chars)."""
+    """Feedback+skills close to the prompt text → additionalContext (~1500 chars)."""
     data = _read_input()
     prompt = str(data.get("prompt") or "")
     session_id = str(data.get("session_id") or "unknown")
@@ -1131,18 +1175,45 @@ def auto_recall(ctx: click.Context) -> None:
     conn = _connect(ctx)
     slugs: list[str] = []
     errors: list[str] = []
+    weak: Callable[[list[str]], set[str]] | None = None
+    dropped: list[str] = []
+    detail: dict[str, Any] = {}
+    min_cosine = _env_share("SKILLMEM_AUTO_RECALL_MIN_COSINE", AUTO_RECALL_MIN_COSINE)
+    min_words = _env_share("SKILLMEM_AUTO_RECALL_MIN_WORDS", AUTO_RECALL_MIN_WORDS)
+    if min_cosine > 0 and min_words > 0:
+        try:
+            cosines = S.query_cosines(conn, query, kinds=("feedback", "skill"))
+        except Exception as exc:        # no measure is not a reason to say nothing
+            errors.append(type(exc).__name__)
+            cosines = None
+        if cosines is None:
+            detail["relevance"] = "off:no-embedding"
+        else:
+            def weak(picked: list[str]) -> set[str]:
+                far = [slug for slug in picked if cosines.get(slug, 1.0) < min_cosine]
+                try:
+                    shares = S.word_shares(conn, query, far) if far else {}
+                except Exception as exc:    # unmeasured is shown, as before
+                    errors.append(type(exc).__name__)
+                    return set()
+                return {slug for slug in far if shares.get(slug, 0.0) < min_words}
+
+            detail.update(min_cosine=min_cosine, min_words=min_words,
+                          best=round(max(cosines.values(), default=0.0), 2))
     context = _recall_sections(
         conn, query, seen=set(), errors=errors,
         skills_limit=2, fb_limit=3, body_chars=400,
         fb_header="### Relevant feedback:",
         skills_header="### Relevant skills (how this was done before):",
         budget=1500 + 3 * _DAY_CHARS,
-        emitted_slugs=slugs,
+        emitted_slugs=slugs, weak=weak, dropped=dropped,
     )
+    if weak is not None:
+        detail["weak"] = len(dropped)
     _append_seen(session_id, slugs)
     _append_shown(session_id, slugs)
     _recall_outcome(context, errors, prompt_chars=len(prompt), n=len(slugs),
-                    slugs=list(slugs), chars=len(context))
+                    slugs=list(slugs), chars=len(context), **detail)
     if not context.strip():
         return
     _emit("UserPromptSubmit", f"📚 Auto-recall from memory (apply if relevant):\n\n{context}")

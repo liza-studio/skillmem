@@ -32,6 +32,10 @@ def _hook(db: Path, name: str, payload: dict, env: dict | None = None) -> str:
 @pytest.fixture
 def db(memhome: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("SKILLMEM_HOOK_LOG", str(tmp_path / "hooks.log"))
+    # These tests are about what the hooks do with what was found. How close a
+    # record must be to be shown has its own file (test_hooks_auto_recall_threshold.py),
+    # and by that measure this fixture's jargon is far from its prompts.
+    monkeypatch.setenv("SKILLMEM_AUTO_RECALL_MIN_COSINE", "0")
     path = memhome / "memory.db"
     conn = S.connect(path)
     S.init_schema(conn)

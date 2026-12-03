@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+- **`auto-recall` stays silent on a weak match.** It showed what the search
+  ranked first, whatever that was: exactly five records in 126 of 144 runs of
+  a pilot, since the ranking (RRF) has an order and no measure of how good
+  its first place is. A record the ranking picked is now shown only when it
+  is close to the prompt by one of two measures, and nothing ranked lower
+  takes the place of one left out:
+  - the cosine of the prompt and the record is at least
+    `SKILLMEM_AUTO_RECALL_MIN_COSINE` (default 0.51), or
+  - the record holds at least `SKILLMEM_AUTO_RECALL_MIN_WORDS` of the
+    prompt's distinct words, stems of three letters and more (default 0.20).
+
+  Either one set to 0 switches the test off. A value that is not a number
+  from 0 to 1 is the default.
+  - Where the defaults come from: the pilot's synthetic database (107 rules,
+    42 skills, short Russian texts) and 56 prompts written for this, each
+    with the records relevant to it, labelled before any score was computed.
+    0.51 is the cosine with the best F1 over the records the hook showed for
+    half of the prompts. Alone it left out 16 of the 34 relevant records, and
+    the model does not see jargon ("deploy only through deploy_gated.sh" is
+    at 0.11 from a prompt that asks how to deploy a hotfix), so the share of
+    words was added: 0.20 is the largest share that keeps 13 of the 14
+    relevant records of the same half. With both, over the 56 prompts, the
+    hook shows 110 records instead of 278, 31 of the 34 relevant ones among
+    them (79 of the 110 are still not relevant), five records at once for 3
+    prompts instead of 54, and nothing for 12 of the 27 prompts that have
+    nothing relevant in memory (before: for none). The second measure was
+    added after both halves had been looked at, so the other half is not an
+    independent check of these numbers.
+  - What it costs. A relevant record that is far by both measures is no
+    longer shown: 3 of 34 on that database, and more where the texts are
+    jargon or the prompt is long (the share of words falls with the length
+    of the prompt). The suite pins one such case with the real model: a
+    skill titled "Рестарт бота…" is not shown for a prompt that says
+    "рестартовать бота", which the stemmer does not join. The agent can
+    still find it by searching; the briefing tells it to.
+  - Each call's line in the hook log carries `min_cosine`, `min_words`, the
+    closest cosine among the rules and skills (`best`) and how many records
+    were left out (`weak`): what to choose other values by.
+  - Without the embedding model (`MEM_SEMANTIC=0`, no `fastembed`, no model
+    in the cache) there is no cosine and the hook shows what ranks first, as
+    before; the log line says `relevance: off:no-embedding`. A record with no
+    embedding is not judged. `tool-recall` is unchanged: its test is the
+    words of the call.
+
 - **The session briefing gives the text of pinned rules only.** Two series of
   24 tasks on one database of 107 rules. With every recent rule's text in the
   briefing (the entry below) the rule one task needed arrived, and so did 36
