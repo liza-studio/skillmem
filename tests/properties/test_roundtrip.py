@@ -161,7 +161,9 @@ def test_export_import_export(title, body, tags, archived, pinned, attachment, s
 # rekinded since left a note stored as an excerpt (*r12 opus review*). The property above
 # moves each of the rest off its default: a field it never moved was compared
 # equal to itself (seventh review: a stored confidence and a cleared deadline).
-UNCOMPARED = {"id", "body_path", "trusted_at", "trusted_by", "deleted_at"}
+# `supersedes_id` is a row id too: the dump carries the slug of the record it
+# names, and the restore finds that record's id (tests/test_superseded.py).
+UNCOMPARED = {"id", "body_path", "trusted_at", "trusted_by", "deleted_at", "supersedes_id"}
 MOVED = {"slug", "kind", "title", "body", "project", "tags", "topics", "visibility", "agent",
          "source_session", "attachments", "ttl_days", "freshness_until", "strength", "pinned",
          "lifecycle", "owner_seal", "confirmed_count", "failure_count", "access_count",

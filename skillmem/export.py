@@ -64,7 +64,8 @@ def _safe_filename(slug: str) -> str:
     return name
 
 
-def _frontmatter(item: S.MemoryItem, *, truncated: bool = False) -> str:
+def _frontmatter(item: S.MemoryItem, *, truncated: bool = False,
+                 supersedes: str | None = None) -> str:
     meta = {
         "name": item.slug,
         "description": item.title,
@@ -109,6 +110,9 @@ def _frontmatter(item: S.MemoryItem, *, truncated: bool = False) -> str:
     # null too: "never" is a value, and the key tells it from a pre-0.12 dump
     meta["last_accessed_at"] = item.last_accessed_at
     meta["last_decayed_at"] = item.last_decayed_at
+    # the slug of the record this one replaces; null too: "replaces nothing"
+    # is a value, and the key tells it from a dump made before 0.14
+    meta["supersedes"] = supersedes
     if truncated:      # only the excerpt follows
         meta["truncated"] = True
     return dump_yaml(meta).strip()
@@ -442,6 +446,7 @@ def _current(conn, item: S.MemoryItem) -> tuple[S.MemoryItem, str] | None:
 def _write_planned(plan: list[tuple[S.MemoryItem, Path]], destination: Path,
                    written: list[str], kept: dict[str, str], bodies: dict[int, str],
                    listed: dict) -> None:
+    slug_of = {item.id: item.slug for item, _ in plan}    # the live records of this dump
     for item, path in plan:
         path.parent.mkdir(parents=True, exist_ok=True)
         body = bodies[item.id]
@@ -453,7 +458,8 @@ def _write_planned(plan: list[tuple[S.MemoryItem, Path]], destination: Path,
             if old is not None and not S.is_excerpt(item, old):
                 body, truncated = old, False
         # body verbatim, plus the one newline the file needs: its hash survives
-        content = ("---\n" + _frontmatter(item, truncated=truncated)
+        content = ("---\n" + _frontmatter(item, truncated=truncated,
+                                          supersedes=slug_of.get(item.supersedes_id))
                    + "\n---\n\n" + body + "\n")
         _publish(path, content.encode("utf-8"), listed)
         written.append(path.relative_to(destination).as_posix())

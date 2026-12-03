@@ -259,7 +259,8 @@ def test_a_held_rule_that_changed_is_offered_as_the_new_text(db, tmp_path):
     shown = json.loads(_hook(db, "pending-rules", stop))["systemMessage"]
     assert "Бронировать без спроса." in shown and "Проверять Booking" not in shown
     item = S.get(S.connect(db), "feedback-hotels")
-    assert H._read_pending(sid)["pending"] == [["feedback-hotels", item.content_hash]]
+    # slug, the text shown, and the record it was shown to replace (none)
+    assert H._read_pending(sid)["pending"] == [["feedback-hotels", item.content_hash, None]]
 
 
 def test_a_held_rule_edited_and_put_back_is_still_on_offer(db, tmp_path):
@@ -326,7 +327,7 @@ def test_a_pending_entry_nobody_was_shown_does_not_survive_a_stop(db, tmp_path):
     H._write_pending(sid, ledger)
     shown = json.loads(_hook(db, "pending-rules", stop))["systemMessage"]
     assert "Никаких хотфиксов" not in shown
-    assert [slug for slug, _ in H._read_pending(sid)["pending"]] == ["feedback-hotels"]
+    assert [slug for slug, *_ in H._read_pending(sid)["pending"]] == ["feedback-hotels"]
 
 
 def test_a_forged_offer_of_this_turns_rule_is_displayed_before_it_can_be_approved(db, tmp_path):

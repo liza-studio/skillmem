@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS memory_items (
     freshness_until INTEGER,
     wordcount       INTEGER NOT NULL DEFAULT 0,
     content_hash    TEXT NOT NULL,
-    supersedes_id   INTEGER REFERENCES memory_items(id) ON DELETE SET NULL, -- unused
+    supersedes_id   INTEGER REFERENCES memory_items(id) ON DELETE SET NULL, -- the record this one replaces (set_supersedes)
     confidence      REAL NOT NULL DEFAULT 1.0,     -- unused: no surface sets or reads it
     strength        REAL NOT NULL DEFAULT 1.0,
     pinned          INTEGER NOT NULL DEFAULT 0,    -- 1 = never decays, never archived (v9)
@@ -858,6 +858,9 @@ class MemoryItem:
     pinned: bool = False
     lifecycle: str = "active"
     owner_seal: int = 0
+    # the row this record replaces (set_supersedes); the mark holds while this
+    # record is live and approved (superseded)
+    supersedes_id: int | None = None
     confirmed_count: int = 0
     failure_count: int = 0
     access_count: int = 0
@@ -1317,15 +1320,22 @@ def _valid_visibility(visibility: str | None) -> str:
     return v
 
 
+_UNSEEN: Any = object()
+
+
 def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
               by: str = "owner", expect_hash: str | None = None,
               expect_kind: str | None = None,
+              expect_supersedes: Any = _UNSEEN,
               owner_prompt: bool = False) -> MemoryItem | None:
     """Grant or withdraw the owner's approval, the owner's act either way.
 
     Approval is pinned to what the owner just read (INV-01): `expect_hash` and
     `expect_kind` are compared under the lock, so a rewrite or a relabel that
     lands between the read and the approval fails instead of being approved.
+    So is `expect_supersedes`, the `supersedes_id` the owner was shown (null
+    too): approving a record is what makes its "replaces" mark hold, and one
+    set after the owner looked would take a rule of theirs out unseen.
     An archived record is refused: it would sit approved and out of every read.
 
     ``owner_prompt`` is the second owner signal: the UserPromptSubmit hook saw
@@ -1338,7 +1348,7 @@ def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
                            f"owner's act; it needs a person at a terminal")
     with tx(conn):     # one step: read, check the text, write
         row = conn.execute(
-            "SELECT id, content_hash, kind, lifecycle FROM memory_items "
+            "SELECT id, content_hash, kind, lifecycle, supersedes_id FROM memory_items "
             "WHERE slug = ? AND deleted_at IS NULL",
             (slug,),
         ).fetchone()
@@ -1350,7 +1360,9 @@ def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
                 f"restore it first (`skillmem skills-archive {slug} --restore`)"
             )
         if trusted and ((expect_hash is not None and row["content_hash"] != expect_hash)
-                        or (expect_kind is not None and row["kind"] != expect_kind)):
+                        or (expect_kind is not None and row["kind"] != expect_kind)
+                        or (expect_supersedes is not _UNSEEN
+                            and row["supersedes_id"] != expect_supersedes)):
             raise MemoryConflict(
                 f"'{slug}' changed since you read it; review it again "
                 f"(`skillmem cat {slug}`) before approving"
@@ -1868,14 +1880,21 @@ def read_record(conn: sqlite3.Connection, slug: str, *,
     """The by-slug read behind `cat`, mem_get and /get: the row, its whole
     body, its links and its history from one committed state (INV-04), so a
     reader never pairs old text with the history of an edit it did not see.
-    ``links_in`` holds the live source rows, for a caller that filters them."""
+    ``links_in`` holds the live source rows, for a caller that filters them.
+    ``supersedes`` is the slug of the record this one names as replaced, and
+    ``superseded_by`` the slug of the approved record that replaces this one."""
     with snapshot(conn):
         item = get(conn, slug)
         if item is None:
             return None
         body = served_body(item)
+        replaced = conn.execute(
+            "SELECT slug FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+            (item.supersedes_id,)).fetchone() if item.supersedes_id else None
         # the words of the text served, which the owner approved (INV-07)
         return {"item": item, "body": body,
+                "supersedes": replaced["slug"] if replaced else None,
+                "superseded_by": _superseded_ids(conn).get(item.id),
                 "links_out": sorted(extract_wikilinks(body)),
                 "links_in": [row for src in links_to(conn, slug)
                              if (row := get(conn, src)) is not None],
@@ -2108,6 +2127,92 @@ def _freshness(now: int, updated_at: int, freshness_until: int | None) -> tuple[
 
 
 # --------------------------------------------------------------------------- #
+# "replaces": a record names the one it stands in place of
+# --------------------------------------------------------------------------- #
+
+# The mark is the newer record's `supersedes_id`, and it holds only while that
+# record is live and approved: an agent can write a rule and say it replaces
+# the owner's, and until the owner approves the new one nothing changes. A
+# replaced record stays in the database and is read by slug; it leaves the
+# briefing and what the hooks show, and goes to the end of a search.
+_REPLACEMENT = ("n.supersedes_id IS NOT NULL AND n.deleted_at IS NULL "
+                "AND n.lifecycle != 'archived' AND n.trusted_at IS NOT NULL")
+_NOT_SUPERSEDED = f"id NOT IN (SELECT n.supersedes_id FROM memory_items n WHERE {_REPLACEMENT})"
+
+
+def _superseded_ids(conn: sqlite3.Connection) -> dict[int, str]:
+    """id of each replaced row -> slug of the approved record replacing it
+    (the most recently changed, when several name the same one)."""
+    return {r[0]: r[1] for r in conn.execute(
+        f"SELECT n.supersedes_id, n.slug FROM memory_items n WHERE {_REPLACEMENT} "
+        "ORDER BY n.updated_at, n.id")}
+
+
+def superseded(conn: sqlite3.Connection) -> dict[str, str]:
+    """slug of each live replaced record -> slug of the record replacing it."""
+    return {r[0]: r[1] for r in conn.execute(
+        "SELECT o.slug, n.slug FROM memory_items n "
+        "JOIN memory_items o ON o.id = n.supersedes_id "
+        f"WHERE {_REPLACEMENT} AND o.deleted_at IS NULL ORDER BY n.updated_at, n.id")}
+
+
+def _superseded_last(conn: sqlite3.Connection, ids: list[int]) -> list[int]:
+    """``ids`` in their order, the replaced ones moved to the end."""
+    old = _superseded_ids(conn)
+    if not old:
+        return ids
+    return [i for i in ids if i not in old] + [i for i in ids if i in old]
+
+
+def set_supersedes(conn: sqlite3.Connection, slug: str, old_slug: str | None, *,
+                   surface: str = "library") -> dict[str, Any] | None:
+    """Say that ``slug`` replaces ``old_slug``, or with ``None`` that it
+    replaces nothing. WRITES the mark and nothing else: text, approval and
+    updated_at are untouched, and so is the replaced record.
+
+    Refused: a record that would replace itself, or one that already replaces
+    it, directly or through others (a circle would take every record in it
+    out); an unknown or deleted ``old_slug``; any change to the mark of a
+    record the owner wrote or approved, without the owner at a terminal
+    (INV-03). ``None`` for an unknown ``slug``."""
+    with tx(conn):
+        row = conn.execute(
+            "SELECT id, supersedes_id, owner_seal FROM memory_items "
+            "WHERE slug = ? AND deleted_at IS NULL", (slug,)).fetchone()
+        if not row:
+            return None
+        target = None
+        if old_slug is not None:
+            old = conn.execute(
+                "SELECT id FROM memory_items WHERE slug = ? AND deleted_at IS NULL",
+                (old_slug,)).fetchone()
+            if not old:
+                raise ValueError(f"not found: {old_slug}")
+            if old["id"] == row["id"]:
+                raise ValueError(f"'{slug}' cannot replace itself")
+            seen: set[int] = set()
+            cur = old["id"]
+            while cur is not None and cur not in seen:
+                seen.add(cur)
+                nxt = conn.execute("SELECT supersedes_id FROM memory_items WHERE id = ?",
+                                   (cur,)).fetchone()
+                cur = nxt["supersedes_id"] if nxt else None
+                if cur == row["id"]:
+                    raise ValueError(f"'{old_slug}' already replaces '{slug}', directly "
+                                     f"or through other records")
+            target = old["id"]
+        changed = row["supersedes_id"] != target
+        if changed and row["owner_seal"] and not _owner(surface):
+            raise SealedRecord(
+                f"'{slug}' is the owner's record (written or approved by them); only "
+                f"the owner at a terminal says what it replaces (`skillmem supersede`)")
+        if changed:
+            conn.execute("UPDATE memory_items SET supersedes_id = ? WHERE id = ?",
+                         (target, row["id"]))
+    return {"slug": slug, "supersedes": old_slug, "changed": changed}
+
+
+# --------------------------------------------------------------------------- #
 # hybrid retrieval: BM25 (lexical) + vector (semantic) fused via RRF
 # --------------------------------------------------------------------------- #
 
@@ -2321,7 +2426,8 @@ def hybrid_rank_ids(
 
     With ``visible`` every match is ranked once and the first ``limit`` ids
     the predicate accepts are returned — a fixed candidate pool let hidden
-    rows crowd a caller's own record out of the page entirely.
+    rows crowd a caller's own record out of the page entirely. A record that
+    an approved one replaces (``superseded``) goes after every other.
     """
     # unfiltered callers keep the fixed pool: RRF over a pool that grows with
     # the limit is not prefix-stable (top-5 at limit 5 != top-5 at limit 100)
@@ -2333,11 +2439,11 @@ def hybrid_rank_ids(
     if not vec:
         scores = _rrf_scores(bm)
         _demote_recaps(conn, scores)
-        return _keep_visible(conn, sorted(scores, key=lambda i: -scores[i]),
-                             visible, limit)
+        ordered = _superseded_last(conn, sorted(scores, key=lambda i: -scores[i]))
+        return _keep_visible(conn, ordered, visible, limit)
     scores = _rrf_scores(bm, vec)
     _demote_recaps(conn, scores)
-    ordered = sorted(scores, key=lambda i: -scores[i])
+    ordered = _superseded_last(conn, sorted(scores, key=lambda i: -scores[i]))
     return _keep_visible(conn, ordered, visible, limit)
 
 
@@ -2365,9 +2471,12 @@ def search(
     rows = [by_id[i] for i in ids if i in by_id]  # preserve fused order
 
     now = _now()
+    replaced = _superseded_ids(conn)
     out: list[dict[str, Any]] = []
     for pos, row in enumerate(rows, start=1):
         d = dict(row)
+        if row["id"] in replaced:        # found, and no longer the rule that holds
+            d["superseded_by"] = replaced[row["id"]]
         # Raw float32 blob: garbage in CLI --format json and a serialization
         # 500 in the HTTP layer. Nothing downstream reads it from a hit.
         d.pop("embedding", None)
@@ -2577,8 +2686,10 @@ def briefing(
         limit = (per_kind_limit if per_kind_limit and per_kind_limit > 0
                  else -1 if full else _BRIEFING_TITLE_ROWS)
         # approved records only: the briefing has no room for a frame (INV-07)
+        # and not replaced: a rule an approved one stands in place of is not given
         approved = ("FROM memory_items WHERE kind = ? AND deleted_at IS NULL "
-                    "AND trusted_at IS NOT NULL AND lifecycle != 'archived'")
+                    "AND trusted_at IS NOT NULL AND lifecycle != 'archived' "
+                    f"AND {_NOT_SUPERSEDED}")
         if pinned_only:
             rules_by_search += conn.execute(
                 f"SELECT COUNT(*) {approved} AND pinned = 0", (kind,)).fetchone()[0]
@@ -3335,9 +3446,10 @@ def recall_skills(
                 chunk,
             ).fetchall()
         })
-    ranked_ids = _keep_visible(conn, sorted(
+    ranked_ids = _keep_visible(conn, _superseded_last(conn, sorted(
         fused, key=lambda i: -fused[i] * (1.0 + strength_by_id.get(i, 0.0) * SKILL_STRENGTH_COEF)
-    ), visible, limit)
+    )), visible, limit)
+    replaced = _superseded_ids(conn)
     fetched = _fetch_live(conn, ranked_ids, visible, kind="skill")
     rows = [fetched[i] for i in ranked_ids if i in fetched]
     now = _now()
@@ -3360,6 +3472,8 @@ def recall_skills(
             "kind": row["kind"],
             "tags": _parse_json_list(row["tags"]),
         }
+        if row["id"] in replaced:
+            d["superseded_by"] = replaced[row["id"]]
         if row["body_path"]:
             d["body"] = served_body(MemoryItem.from_row(row))
         results.append(d)

@@ -247,6 +247,9 @@ def import_vault(
 def _run_import(conn, root, assets_root, kind, project_override,
                 skip_auto_memories, report, default_origin="owner") -> None:
     claimed: dict[str, Path] = {}    # slug -> the file that wrote it in this run
+    # what each dumped record says it replaces: set when every file is in, the
+    # replaced record may be a later file of the same dump
+    replaces: list[tuple[str, str | None, str]] = []
     for path, refused in iter_notes(root, SUPPORTED_TEXT):
         rel = path.relative_to(root).as_posix()   # one spelling on every OS, as packs report
         if refused:
@@ -400,9 +403,20 @@ def _run_import(conn, root, assets_root, kind, project_override,
                         S.set_pinned(conn, slug, True)     # the row's own flag, untouched
                 if pinned is not None:
                     S.set_pinned(conn, slug, pinned)
+                # only a dump that RECORDS the mark may change it (null clears it)
+                if dump and "supersedes" in meta:
+                    if not isinstance(meta["supersedes"], (str, type(None))):   # INV-14
+                        raise ValueError(f"invalid supersedes {meta['supersedes']!r}")
+                    replaces.append((slug, meta["supersedes"] or None, rel))
                 if existed:
                     report.updated += 1
                 else:
                     report.inserted += 1
         except Exception as exc:  # noqa: BLE001
+            report.failed.append((rel, repr(exc)))
+    for slug, old_slug, rel in replaces:
+        try:
+            with S.tx(conn):
+                S.set_supersedes(conn, slug, old_slug, surface="dump")
+        except Exception as exc:  # noqa: BLE001 — the record is in, its mark is not
             report.failed.append((rel, repr(exc)))

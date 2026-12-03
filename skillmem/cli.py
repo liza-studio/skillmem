@@ -176,6 +176,8 @@ def search(
         rank = h.get("rank")
         origin = h.get("origin") or "unknown"
         mark = "" if shown["trusted"] else "  [unapproved]"
+        if h.get("superseded_by"):       # found, and another record holds in its place
+            mark += f"  [superseded by {h['superseded_by']}]"
         click.echo(f"[{h['kind']:<9}] {h['slug']}  (rank={rank:.2f}) "
                    f"origin={origin}{mark}")
         click.echo(f"    {shown['title']}")
@@ -218,6 +220,12 @@ def cat(ctx: click.Context, slug: str, history: bool, links: bool) -> None:
         click.echo(f"source_session={item.source_session}")
     if item.body_path:
         click.echo(f"body_path={item.body_path}")
+    if record["supersedes"]:
+        click.echo(f"supersedes={record['supersedes']}"
+                   + ("" if item.trusted_at else " (holds once this record is approved)"))
+    if record["superseded_by"]:
+        click.echo(f"superseded_by={record['superseded_by']} — that record holds in "
+                   f"place of this one")
     click.echo("")
     click.echo(shown["body"])
     if links:
@@ -317,6 +325,12 @@ def write(
         click.echo(f"CONFLICT: {exc}", err=True)   # same prefix as learn; exit 2 is write's convention
         sys.exit(2)
     click.echo(f"OK: {result.slug} (id={result.id})")
+    if result.supersedes_id and result.trusted_at:
+        # written at a terminal, the text is approved, and its mark holds with it
+        old = S.read_record(conn, result.slug)
+        if old and old["supersedes"]:
+            click.echo(f"note: '{result.slug}' replaces '{old['supersedes']}', which is no "
+                       f"longer handed out (`skillmem supersede {result.slug} --off` undoes it)")
 
 
 def _owner_only(verb: str) -> None:
@@ -474,9 +488,10 @@ def _as_seen(text: str, keep: str = "") -> str:
                    else ch.encode("unicode_escape").decode("ascii") for ch in text)
 
 
-def _show_for_approval(seen: S.MemoryItem) -> bool:
-    """Print the full text the owner is about to approve; False when only an
-    excerpt exists (never approve text this terminal did not show)."""
+def _show_for_approval(seen: S.MemoryItem, conn: Any = None) -> bool:
+    """Print the full text the owner is about to approve, and the record it
+    says it replaces; False when only an excerpt exists (never approve text
+    this terminal did not show)."""
     shown = S.load_body(seen)
     if S.is_excerpt(seen, shown):
         return False
@@ -485,6 +500,13 @@ def _show_for_approval(seen: S.MemoryItem) -> bool:
     click.echo("")
     click.echo(_as_seen(shown, keep="\n\t"))
     click.echo("--- end ---")
+    old = conn.execute("SELECT slug, title FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+                       (seen.supersedes_id,)).fetchone() if conn is not None and seen.supersedes_id else None
+    if old:
+        # approving this is what takes the other record out of the briefing and the hooks
+        click.echo(f"REPLACES: {_as_seen(old['slug'])} — {_as_seen(old['title'])}")
+        click.echo("  (approved, this record is handed out in place of that one; "
+                   f"`skillmem cat {_as_seen(old['slug'])}` shows it)")
     return True
 
 
@@ -514,7 +536,7 @@ def review_cmd(ctx: click.Context, types: str) -> None:
         if seen is None or seen.trusted_at is not None:   # changed since the listing
             continue
         click.echo(f"\n[{n}/{len(slugs)}]")
-        if not _show_for_approval(seen):
+        if not _show_for_approval(seen, conn):
             click.echo(f"skipped: only an excerpt of '{_as_seen(slug)}' exists "
                        f"(`skillmem verify`)")
             continue
@@ -527,7 +549,7 @@ def review_cmd(ctx: click.Context, types: str) -> None:
         try:
             # pinned to the text and kind just shown, as in `trust`
             S.set_trust(conn, slug, trusted=True, expect_hash=seen.content_hash,
-                        expect_kind=seen.kind)
+                        expect_kind=seen.kind, expect_supersedes=seen.supersedes_id)
         except S.MemoryConflict as exc:
             click.echo(f"not approved: {exc}")
             continue
@@ -554,7 +576,7 @@ def trust_cmd(ctx: click.Context, slug: str, untrust: bool) -> None:
     if seen is None:
         raise click.ClickException(f"no memory with slug '{slug}'")
     if not untrust:
-        if not _show_for_approval(seen):
+        if not _show_for_approval(seen, conn):
             raise click.ClickException(
                 f"'{slug}' keeps its text in a file that is missing or does not "
                 f"match what was approved, so only an excerpt can be shown. "
@@ -565,7 +587,8 @@ def trust_cmd(ctx: click.Context, slug: str, untrust: bool) -> None:
     try:
         item = S.set_trust(conn, slug, trusted=not untrust,
                            expect_hash=None if untrust else seen.content_hash,
-                           expect_kind=None if untrust else seen.kind)
+                           expect_kind=None if untrust else seen.kind,
+                           **({} if untrust else {"expect_supersedes": seen.supersedes_id}))
     except S.MemoryConflict as exc:
         raise click.ClickException(str(exc))
     conn.commit()
@@ -2417,6 +2440,43 @@ def pin(ctx: click.Context, slug: str, off: bool) -> None:
     if result["lifecycle"] == "archived":     # pinning does not un-archive
         click.echo(f"note: '{slug}' is archived and stays out of search, recall and "
                    f"inject — run `skillmem skills-restore {slug}` to bring it back.")
+
+
+@main.command()
+@click.argument("slug")
+@click.argument("old_slug", required=False)
+@click.option("--off", is_flag=True, help="SLUG replaces nothing: take the mark off.")
+@click.pass_context
+def supersede(ctx: click.Context, slug: str, old_slug: str | None, off: bool) -> None:
+    """Say that SLUG replaces OLD_SLUG (mirrors mem_update's `supersedes`).
+
+    For a rule that changed: the new record is written under its own slug, and
+    this says which one it stands in place of. While the new record is
+    approved, the old one is not in the briefing, is not shown by the hooks
+    and comes last in a search; it stays in the database (`skillmem cat`).
+    Nothing is deleted, and `--off` undoes it. The mark of a record you wrote
+    or approved changes only at your terminal.
+    """
+    if bool(old_slug) == off:
+        raise click.UsageError("name the record SLUG replaces, or pass --off (not both)")
+    conn = _conn(ctx.obj["db_path"])
+    try:
+        result = S.set_supersedes(conn, slug, None if off else old_slug, surface="cli")
+    except (S.SealedRecord, ValueError) as exc:
+        raise SystemExit(str(exc))
+    if not result:
+        click.echo(f"not found: {slug}", err=True)
+        sys.exit(1)
+    conn.commit()
+    click.echo(f"{slug} supersedes {result['supersedes'] or 'nothing'}"
+               + ("" if result["changed"] else " (already)"))
+    item = S.get(conn, slug)
+    if result["supersedes"] and item is not None and (
+            item.trusted_at is None or item.lifecycle == "archived"):
+        click.echo(f"note: '{slug}' is not approved"
+                   + (" and is archived" if item.lifecycle == "archived" else "")
+                   + f", so '{result['supersedes']}' is still handed out; the mark holds "
+                   f"once you approve it (`skillmem trust {slug}`).")
 
 
 @main.group()

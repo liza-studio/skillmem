@@ -215,7 +215,7 @@ Claude Code mechanism and do not run in the chat app.
 | `mem_get` | Fetch one memory by slug, with history and wikilinks |
 | `mem_list` | List memories by kind/project, most recent first |
 | `mem_write` | Insert a new memory; refuses silent overwrites and near-duplicates |
-| `mem_update` | Update an existing memory; old version is kept in the hash-chained history. Refused for an archived record and for one the owner wrote or approved |
+| `mem_update` | Update an existing memory; old version is kept in the hash-chained history. `supersedes` names the record this one replaces (see [When a rule changes](#hooks)). Refused for an archived record and for one the owner wrote or approved |
 | `mem_learn` | Record an after-action skill (trigger / steps / outcome / lessons) |
 | `mem_recall` | Find relevant skills for a task, strength-weighted; refreshes recency |
 | `mem_reinforce` | Record how a skill turned out; only outside evidence moves strength |
@@ -300,6 +300,16 @@ it. They are glob matches on the command line before the shell rewrites it, so t
 wall either: `script -qec "skillmem tr''ust x" /dev/null` matches none of them. Other agents
 need the equivalent rules in their own permission config.
 
+**When a rule changes.** Write the new rule under its own slug and say which one it replaces:
+`skillmem supersede <new> <old>` (an agent: `mem_update` with `supersedes`). While the new record
+is approved, the old one is not in the briefing, is not shown by `auto-recall` or `tool-recall`,
+and comes last in a search, marked `superseded_by`; `skillmem cat <old>` still reads it, and
+`skillmem supersede <new> --off` brings it back. Nothing is deleted. The mark of a record you
+wrote or approved changes only at your terminal, and a mark an agent puts on its own record does
+nothing until you approve that record: `trust`, `review` and the offer in chat show what it says
+it replaces before you answer. skillmem does not find such pairs itself: two rules about the same
+thing with no mark both arrive, each with the day it last changed.
+
 ## CLI highlights
 
 ```bash
@@ -309,6 +319,9 @@ skillmem skills-top              # list skills with strength bars
 skillmem decay --days 14         # manual decay + lifecycle sweep
 skillmem search "hash chain"     # kind `note` (recaps, `write`'s default) hidden; --notes to include
 skillmem trust skill-x           # approve a memory as a rule (--untrust to withdraw)
+skillmem pin deploy-gate         # no decay; a pinned approved rule is in every session briefing
+skillmem supersede new-rule old-rule   # the old rule is no longer handed out (--off undoes it)
+skillmem doctor                  # database, embedding model, do the pinned rules fit the briefing
 skillmem recap                   # write a recap now (sends the transcript's tail to the model)
 skillmem hooks-status            # what the hooks actually did: runs, skips, failures
 skillmem verify --strict         # history rows still chain, body files match

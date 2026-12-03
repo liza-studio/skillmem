@@ -759,12 +759,22 @@ def _recall_sections(
     from the query to show: those are taken out (and listed in ``dropped``),
     and nothing ranked lower takes their place.
     """
+    # A record an approved one replaces is not handed out: the search would
+    # put it last, a hook does not show it at all.
+    try:
+        replaced = set(S.superseded(conn))
+    except Exception as exc:
+        if errors is not None:
+            errors.append(type(exc).__name__)
+        replaced = set()
+
     # Each side of the trust boundary is retrieved with its own limit, and the
     # approval test, what the session already saw and min_strength are asked
     # inside the ranking (storage._keep_visible), before the limit is taken.
     def _wanted(meta: dict[str, Any]) -> bool:
         slug = meta.get("slug")
-        return slug not in seen and (only is None or slug in only)
+        return (slug not in seen and slug not in replaced
+                and (only is None or slug in only))
 
     def _approved(meta: dict[str, Any]) -> bool:
         return meta.get("trusted_at") is not None and _wanted(meta)
@@ -1023,9 +1033,14 @@ def pending_rules(ctx: click.Context) -> None:
                 or len(pending) >= _PENDING_MAX_RULES):
             too_long.append(slug)
             continue
-        pending.append([slug, content_hash])
+        # with what it replaces: approving it takes that record out of the
+        # briefing and the hooks, and "approve" covers the mark as shown
+        pending.append([slug, content_hash, item.supersedes_id])
         compact = re.sub(r"\n\s*\n+", "\n", body.strip())    # the words, not the spacing
-        blocks.append(f"[{len(pending)}] {_shown(item.title)}\n{_shown(compact)}")
+        old = conn.execute("SELECT slug FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+                           (item.supersedes_id,)).fetchone() if item.supersedes_id else None
+        blocks.append(f"[{len(pending)}] {_shown(item.title)}\n{_shown(compact)}"
+                      + (f"\n(заменяет / replaces: {_shown(old['slug'])})" if old else ""))
     ledger.update(offered=sorted(offered), pending=pending)
     _write_pending(session_id, ledger)
     if not blocks and not too_long:
@@ -1068,10 +1083,12 @@ def _owner_approval(ctx: click.Context, session_id: str, prompt: str) -> bool:
     except Exception:
         return False
     done, failed = [], []
-    for slug, content_hash in pending:
+    for slug, content_hash, *shown in pending:
         try:
+            # an offer written before the mark was shown names none: no mark
             S.set_trust(conn, slug, trusted=True, by="owner-prompt",
-                        expect_hash=content_hash, owner_prompt=True)
+                        expect_hash=content_hash, owner_prompt=True,
+                        expect_supersedes=shown[0] if shown else None)
             conn.commit()
             done.append(slug)
         except (S.MemoryConflict, S.SealedRecord):

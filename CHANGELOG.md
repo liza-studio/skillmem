@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **A rule that another approved record replaces is no longer handed out.**
+  In the pilot an old rule ("sums in thousands") was the first result of
+  every search for it and the rule that replaced it was the fifth; nothing in
+  the database said one stood for the other, and which of two similar texts
+  is the newer one cannot be told from the texts. The column `supersedes_id`
+  was in the schema and unused. A record now names the one it replaces:
+  - `skillmem supersede NEW OLD` (`--off` takes the mark off), or `mem_update`
+    with `supersedes` (a slug; null clears it). The mark is one field of the
+    new record; the old record is not changed and not deleted.
+  - The mark holds while the new record is live and approved. Then the old
+    one is not in the session briefing (and is not counted there), is not
+    shown by `auto-recall` or `tool-recall`, and comes after every other
+    result in `search`, `mem_search`, `recall` and `mem_recall`, where its
+    entry says `superseded_by`. `skillmem cat` and `mem_get` still read it and
+    say what replaced it. Delete, archive or un-approve the new record, or
+    take the mark off, and the old one is back.
+  - An agent cannot use this to take a rule of yours out. The mark of a
+    record you wrote or approved changes only at your terminal (INV-03). An
+    agent can mark a record of its own, and that changes nothing until you
+    approve the record; `skillmem trust`, `skillmem review` and the offer in
+    chat show what the record says it replaces before you answer, and a mark
+    that changed after you were shown the record fails the approval, as a
+    changed text does. `skillmem write` at a terminal, which approves the
+    text it writes, prints a note when that record carries a mark.
+  - A record cannot replace itself or a record that already replaces it,
+    directly or through others. A chain is fine: every link but the last is
+    out.
+  - `export-all` writes `supersedes: <slug>` (null when there is none), and
+    `import-vault` restores it for a dump that has the key, after every file
+    is in; a dump made before 0.14 leaves the mark as it is. Approval does
+    not travel with a dump, so a restored mark holds once the new record is
+    approved again. A dump naming a record that is not there fails that file
+    in the report; the record itself is imported.
+  - Not done: nothing marks a pair by itself. Two rules about the same thing
+    with no mark are both handed out, each with its date, as before.
+
 - **`auto-recall` stays silent on a weak match.** It showed what the search
   ranked first, whatever that was: exactly five records in 126 of 144 runs of
   a pilot, since the ranking (RRF) has an order and no measure of how good

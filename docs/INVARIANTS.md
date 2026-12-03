@@ -1142,6 +1142,14 @@ row). On insert it is the surface's stamp.
 *Rule:* INV-03: `set_pinned` refuses to change the flag of a sealed row
 without `owner_present()`.
 
+**C8a: supersedes (0.14).** `skillmem supersede`, `mem_update`'s `supersedes`
+and `set_supersedes` write which record a record replaces. Same rule: the mark
+of a sealed row changes only with `owner_present()`. The mark takes the
+replaced row out of the briefing and the hooks only while the marking row is
+approved, so an agent's mark on its own row does nothing until the owner
+approves that row, and the approval is pinned to the mark shown (INV-01:
+`set_trust(expect_supersedes=...)`).
+
 **C9: lifecycle under a write.** Every surface agrees (the archived state is
 left in place), and every surface violates INV-08. See K1.
 

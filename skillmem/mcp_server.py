@@ -96,6 +96,8 @@ def _tool_search(args: dict[str, Any]) -> list[TextContent]:
             "snippet": h.get("snippet"),
             "updated_at": h["updated_at"],
             "origin": h.get("origin") or "unknown",
+            # found, and another record holds in its place: read that one
+            **({"superseded_by": h["superseded_by"]} if h.get("superseded_by") else {}),
         })
         for h in hits
     ]
@@ -117,6 +119,8 @@ def _tool_get(args: dict[str, Any]) -> list[TextContent]:
     payload["links_out"] = record["links_out"]
     frame_for_model(item, payload)  # unapproved → title, body, links inside the frame
     payload["links_in"] = [row.slug for row in record["links_in"]]
+    payload["supersedes"] = record["supersedes"]
+    payload["superseded_by"] = record["superseded_by"]
     if args.get("include_history"):
         payload["history"] = [frame_history(h) for h in record["history"]]
     return _ok(payload)
@@ -209,29 +213,42 @@ def _tool_update(args: dict[str, Any]) -> list[TextContent]:
     slug, body, reason = args["slug"], args["body"], args.get("reason")
     if not reason:
         return _err("reason is required")
+    marks = "supersedes" in args
+    if marks and not isinstance(args["supersedes"], (str, type(None))):
+        return _err("supersedes is a slug, or null to clear it")
     conn = _shared_conn()
     # the existence check and the write in one transaction; a title the client
-    # did not send is the one this lock reads
-    with S.tx(conn):
-        existing = S.get(conn, slug)
-        if not existing:
-            return _err(f"not found: {slug}")
-        item = S.MemoryItem(
-            slug=slug, body=body, origin="agent",   # the words are the agent's now
-            title=(args["title"] or "") if "title" in args else existing.title,
-            kind=args.get("kind", existing.kind), project=args.get("project"),
-            tags=args.get("tags") or [], topics=args.get("topics") or [],
-            agent=_agent(),
-        )
-        try:
+    # did not send is the one this lock reads. The mark too: a refused mark
+    # leaves the text as it was (the exception leaves tx(), which rolls back).
+    try:
+        with S.tx(conn):
+            existing = S.get(conn, slug)
+            if not existing:
+                return _err(f"not found: {slug}")
+            item = S.MemoryItem(
+                slug=slug, body=body, origin="agent",   # the words are the agent's now
+                title=(args["title"] or "") if "title" in args else existing.title,
+                kind=args.get("kind", existing.kind), project=args.get("project"),
+                tags=args.get("tags") or [], topics=args.get("topics") or [],
+                agent=_agent(),
+            )
             result = S.upsert(
                 conn, item, surface="mcp", reason=reason,
                 actor=f"mcp:{_agent()}",
                 explicit=_named(args, ("kind", "project", "tags", "topics")),
             )
-        except (S.MemoryConflict, S.SealedRecord, ValueError) as exc:
-            return _err(str(exc))
-    return _ok({"ok": True, "slug": result.slug, "history_entries": len(S.history(conn, slug))})
+            if marks:
+                S.set_supersedes(conn, slug, args["supersedes"] or None, surface="mcp")
+    except (S.MemoryConflict, S.SealedRecord, ValueError) as exc:
+        return _err(str(exc))
+    out: dict[str, Any] = {"ok": True, "slug": result.slug,
+                           "history_entries": len(S.history(conn, slug))}
+    if marks:
+        out["supersedes"] = args["supersedes"] or None
+        if out["supersedes"] and S.superseded(conn).get(out["supersedes"]) != slug:
+            out["note"] = (f"'{slug}' is not approved, so '{out['supersedes']}' is still "
+                           "handed out; the mark holds once the owner approves this record.")
+    return _ok(out)
 
 
 def _tool_learn(args: dict[str, Any]) -> list[TextContent]:
@@ -493,7 +510,12 @@ TOOLS: list[Tool] = [
             "DROPS the owner's approval — approval belongs to the words that were "
             "approved. Same text with new metadata changes only the metadata and "
             "keeps approval. Fields omitted stay as they were, a field sent as null "
-            "is cleared; `ttl_days` cannot be changed here. Fails for an unknown or "
+            "is cleared; `ttl_days` cannot be changed here. `supersedes` names the slug "
+            "of the record this one REPLACES (a rule that changed; null clears the mark): "
+            "once the owner approves this record, the replaced one is no longer in the "
+            "briefing or the hooks' output and comes last in a search; it is not deleted. "
+            "The mark changes nothing while this record is unapproved, and fails for an "
+            "unknown slug, for the record itself and for a circle. Fails for an unknown or "
             "deleted slug (create with mem_write), an archived one, and a record the "
             "owner wrote or approved (only the owner changes it; write a proposal "
             "under a new slug). Returns ok, slug and the history length. Use mem_reinforce "
@@ -511,6 +533,9 @@ TOOLS: list[Tool] = [
                 "project": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "topics": {"type": "array", "items": {"type": "string"}},
+                "supersedes": {"type": ["string", "null"],
+                               "description": "Slug of the record this one replaces; "
+                                              "null takes the mark off."},
             },
             "required": ["slug", "body", "reason"],
         },
