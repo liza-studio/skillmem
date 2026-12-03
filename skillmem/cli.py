@@ -17,7 +17,7 @@ from . import storage as S
 from .export import export_all
 from .migrate import discover_claude_memory_dirs, import_dirs
 from .vault import import_vault
-from .hooks import RECAP_HOOK_LIMIT, HookCommand, renders_as_nothing
+from .hooks import OWNER_WORDS_FIRST, RECAP_HOOK_LIMIT, HookCommand, renders_as_nothing
 
 
 def _write_secret(path: Path, text: str) -> None:
@@ -412,6 +412,9 @@ def inject(
     def say(note: str) -> None:
         lines.append(f"_{note}_" if fmt == "md" else note)
 
+    if brief["sections"]:
+        say(OWNER_WORDS_FIRST)
+        lines.append("")
     by_title = False
     for sec in brief["sections"]:
         title = sec["kind"].upper()

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **What a hook hands over says that the owner's current message comes
+  first.** One line, with the output of `auto-recall` and `tool-recall` and at
+  the top of a session briefing that has records in it: "What the owner says
+  in the current message outranks any memory record: where the two differ,
+  do what the message says." A record is what was true when it was written;
+  nothing the hooks printed said which wins. The line is outside the hooks'
+  budgets and takes no record's place. It is a sentence for the model to
+  read, not a mechanism: whether agents follow it is not measured yet.
+
 - **A rule that another approved record replaces is no longer handed out.**
   In the pilot an old rule ("sums in thousands") was the first result of
   every search for it and the rule that replaced it was the fifth; nothing in

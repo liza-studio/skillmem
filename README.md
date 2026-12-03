@@ -265,6 +265,10 @@ status (`ok`, `empty`, `skip`, `failed`), a reason and a duration; `hooks-status
 statuses per hook and says which stretch of the log it counted. A hook killed from outside
 (Claude Code's own hook timeout) leaves no line.
 
+What `inject`, `auto-recall` and `tool-recall` hand over begins with one line: what the owner says in
+the current message outranks any memory record, and where the two differ the agent does what the
+message says. It is a sentence for the model, not a mechanism.
+
 Anything a hook injects that you have not approved travels inside a marked block:
 
 ```
