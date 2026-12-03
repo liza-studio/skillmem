@@ -190,10 +190,14 @@ def test_the_event_says_how_close_the_closest_was(db, tmp_path):
 
 
 def test_a_weak_record_is_not_marked_as_shown(db):
-    """What was dropped may be shown later, when a prompt is about it."""
+    """What was left out was not shown: neither ledger of the session has it,
+    so tool-recall may still offer it and its count of showings is not spent."""
+    from skillmem import hooks as H
     _auto_recall(db)
-    context = _auto_recall(db, "проверь договор перед подписанием, до продаж")
-    assert "[dogovor-proverka]" in context
+    assert "svodka-format" in H._read_seen("s-threshold")
+    assert "dogovor-proverka" not in H._read_seen("s-threshold")
+    assert "dogovor-proverka" not in H._shown_counts("s-threshold")
+    assert "skill-pogoda" not in H._shown_counts("s-threshold")
 
 
 def test_tool_recall_is_not_touched(db, monkeypatch):
@@ -206,38 +210,56 @@ def test_tool_recall_is_not_touched(db, monkeypatch):
     assert "[dogovor-proverka]" in result.output
 
 
-def test_cosines_are_of_the_kinds_asked_and_of_live_rows(db):
+def test_closeness_gives_both_measures_and_the_text_they_were_made_of(db):
     conn = S.connect(db)
-    S.upsert(conn, S.MemoryItem(slug="note-svodka", kind="note", title="Сводка", body="x"))
-    conn.execute("UPDATE memory_items SET lifecycle = 'archived' WHERE slug = 'skill-pogoda'")
+    near = S.closeness(conn, "сводка: проверить договоры, договор и до продажи!",
+                       ["dogovor-proverka", "svodka-format", "svodka-i-dogovor", "no-such"])
+    assert set(near) == {"dogovor-proverka", "svodka-format", "svodka-i-dogovor"}
+    # the prompt points along «сводка» and «договор» both
+    assert near["svodka-i-dogovor"]["cosine"] == pytest.approx(1.0)
+    assert near["svodka-format"]["cosine"] == pytest.approx(0.7071, abs=1e-3)
+    # distinct stems of three letters and more: сводк, провер, договор, продаж
+    assert near["dogovor-proverka"]["words"] == pytest.approx(3 / 4)
+    assert near["svodka-format"]["words"] == pytest.approx(2 / 4)
+    assert near["svodka-format"]["content_hash"] == S.get(conn, "svodka-format").content_hash
+    assert S.closeness(conn, "сводка", []) == {}
+    assert S.closeness(conn, "до и на", ["svodka-format"])["svodka-format"]["words"] == 0.0
+    conn.execute("UPDATE memory_items SET embedding = NULL WHERE slug = 'svodka-format'")
     conn.commit()
-    assert S.query_cosines(conn, "сводка продаж", kinds=()) is None
-    cos = S.query_cosines(conn, "сводка продаж", kinds=("feedback", "skill"))
-    assert set(cos) == {"svodka-format", "svodka-i-dogovor", "dogovor-proverka",
-                        "svodka-chuzhaya", "dogovor-chuzhoy"}
-    assert cos["svodka-format"] == pytest.approx(1.0)
-    assert cos["svodka-i-dogovor"] == pytest.approx(0.7071, abs=1e-3)
-    assert cos["dogovor-proverka"] == pytest.approx(0.0)
+    assert S.closeness(conn, "сводка", ["svodka-format"])["svodka-format"]["cosine"] is None
     conn.close()
 
 
-def test_word_shares_count_distinct_stems_of_three_letters_and_more(db):
+def test_closeness_is_none_without_a_model_and_inside_a_transaction(db, monkeypatch):
     conn = S.connect(db)
-    shares = S.word_shares(conn, "Проверить договоры, договор и до продажи!",
-                           ["dogovor-proverka", "svodka-format", "no-such"])
-    assert shares == {"dogovor-proverka": pytest.approx(1.0),      # провер, договор, продаж
-                      "svodka-format": pytest.approx(1 / 3)}
-    assert S.word_shares(conn, "до и на", ["dogovor-proverka"]) == {}
-    assert S.word_shares(conn, "договор", []) == {}
+    with S.tx(conn):
+        assert S.closeness(conn, "сводка", ["svodka-format"]) is None
+    monkeypatch.setenv("MEM_SEMANTIC", "0")
+    assert S.closeness(conn, "сводка", ["svodka-format"]) is None
     conn.close()
 
 
-def test_a_failed_count_of_words_shows_the_record(db, monkeypatch, tmp_path):
+def test_a_record_rewritten_since_the_search_read_it_is_not_judged(db, monkeypatch):
+    """The measure is of the text in the database now; the row the hook holds
+    is the one the search read. When they differ, the record is shown."""
+    real = S.closeness
+
+    def later(conn, query, slugs):
+        near = real(conn, query, slugs)
+        near["dogovor-proverka"]["content_hash"] = "another-text"
+        return near
+    monkeypatch.setattr(S, "closeness", later)
+    context = _auto_recall(db)
+    assert "[dogovor-proverka]" in context and "[skill-pogoda]" not in context
+
+
+def test_a_failed_measure_shows_the_records(db, monkeypatch, tmp_path):
     def broken(*a, **kw):
         raise RuntimeError("no")
-    monkeypatch.setattr(S, "word_shares", broken)
+    monkeypatch.setattr(S, "closeness", broken)
     assert "[dogovor-proverka]" in _auto_recall(db)
-    assert _event(tmp_path)["search_errors"] == 1
+    event = _event(tmp_path)
+    assert event["search_errors"] == 1 and event["relevance"] == "off:no-embedding"
 
 
 # --- the price, with the real model ------------------------------------------

@@ -414,9 +414,37 @@ def _run_import(conn, root, assets_root, kind, project_override,
                     report.inserted += 1
         except Exception as exc:  # noqa: BLE001
             report.failed.append((rel, repr(exc)))
-    for slug, old_slug, rel in replaces:
+    # Every mark that changes is taken off before any is set: the dump may
+    # turn a pair around (B replaced A, now A replaces B), and set before the
+    # other is cleared that reads as a circle. A mark the dump repeats is left
+    # alone (a sealed row's mark is not anyone's to rewrite, even to itself).
+    # A mark that cannot be set leaves the record the one it had.
+    def _mark(slug: str, old_slug: str | None, rel: str | None) -> bool:
         try:
             with S.tx(conn):
                 S.set_supersedes(conn, slug, old_slug, surface="dump")
+            return True
         except Exception as exc:  # noqa: BLE001 — the record is in, its mark is not
-            report.failed.append((rel, repr(exc)))
+            if rel is not None:
+                report.failed.append(
+                    (rel, f"imported, but its `supersedes` was not restored: {exc!r}"))
+            return False
+
+    changing = []
+    for slug, old_slug, rel in replaces:
+        # the mark as it is, and the slug it names while that record is live:
+        # a mark on a deleted record is a mark, and `supersedes: null` clears it
+        now = conn.execute(
+            "SELECT n.supersedes_id, o.slug, o.deleted_at FROM memory_items n "
+            "LEFT JOIN memory_items o ON o.id = n.supersedes_id "
+            "WHERE n.slug = ? AND n.deleted_at IS NULL", (slug,)).fetchone()
+        if now is None:
+            continue
+        had = now[1] if now[0] is not None and now[2] is None else None
+        if (now[0] is None and old_slug is None) or (had is not None and had == old_slug):
+            continue
+        if _mark(slug, None, rel):
+            changing.append((slug, old_slug, had, rel))
+    for slug, old_slug, had, rel in changing:
+        if old_slug is not None and not _mark(slug, old_slug, rel) and had is not None:
+            _mark(slug, had, None)

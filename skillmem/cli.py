@@ -325,12 +325,17 @@ def write(
         click.echo(f"CONFLICT: {exc}", err=True)   # same prefix as learn; exit 2 is write's convention
         sys.exit(2)
     click.echo(f"OK: {result.slug} (id={result.id})")
-    if result.supersedes_id and result.trusted_at:
-        # written at a terminal, the text is approved, and its mark holds with it
-        old = S.read_record(conn, result.slug)
-        if old and old["supersedes"]:
-            click.echo(f"note: '{result.slug}' replaces '{old['supersedes']}', which is no "
-                       f"longer handed out (`skillmem supersede {result.slug} --off` undoes it)")
+    # approving the text here does not approve a mark or a pin you were not
+    # shown; the write says what it took off (read under its own lock, INV-05)
+    took_off = getattr(result, "took_off", {})
+    if "supersedes" in took_off:
+        was = took_off["supersedes"]
+        click.echo(f"note: '{result.slug}' was marked as replacing "
+                   f"'{was or 'a deleted record'}' before you approved it; the mark was "
+                   f"taken off." + (f" To set it: `skillmem supersede {result.slug} {was}`"
+                                    if was else ""))
+    if took_off.get("pinned"):
+        click.echo(_UNPINNED_NOTE.format(slug=result.slug))
 
 
 def _owner_only(verb: str) -> None:
@@ -398,13 +403,40 @@ def inject(
     text while the budget lasts, and how many more rules a search will find."""
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
-    brief = S.briefing(
-        conn, kinds=kinds, budget_tokens=budget_tokens, per_kind_limit=per_kind,
-        max_chars=None if fmt == "json" else S.BRIEFING_HOOK_CHARS, rules=rules,
-    )
     if fmt == "json":
+        brief = S.briefing(conn, kinds=kinds, budget_tokens=budget_tokens,
+                           per_kind_limit=per_kind, rules=rules)
         click.echo(json.dumps(brief, ensure_ascii=False, indent=2))
         return
+    click.echo(_hook_briefing(conn, kinds=kinds, budget_tokens=budget_tokens,
+                              per_kind_limit=per_kind, rules=rules, fmt=fmt)[1])
+
+
+def _hook_briefing(conn: Any, *, fmt: str = "md", **asked: Any) -> tuple[dict[str, Any], str]:
+    """The briefing a hook prints, and what it was made of.
+
+    The records stop at BRIEFING_HOOK_CHARS and the notes around them are
+    each bounded, but all the notes at once (pinned rules that were cut,
+    rules awaiting re-approval, the counts) pushed the whole past what a hook
+    may print, and Claude Code then shows a preview of it. The records give
+    way: the notes say what is missing and where to read it."""
+    room = S.BRIEFING_HOOK_CHARS
+    for _ in range(4):
+        brief = S.briefing(conn, max_chars=room, **asked)
+        text = _briefing_text(brief, fmt)
+        if len(text) <= _HOOK_OUTPUT_CHARS or room <= 0:
+            break
+        # the notes grow as records are cut: take more than the overflow
+        room = max(0, room - (len(text) - _HOOK_OUTPUT_CHARS) - 300)
+    return brief, text
+
+
+# what the whole briefing may be: under Claude Code's 10,000, with a margin
+_HOOK_OUTPUT_CHARS = 9_700
+
+
+def _briefing_text(brief: dict[str, Any], fmt: str) -> str:
+    """The briefing as `inject` prints it for a hook (`md` or `text`)."""
     lines: list[str] = []
     if fmt == "md":
         lines.append("# skillmem briefing\n")
@@ -426,8 +458,8 @@ def inject(
                 + "The date is the day a rule last changed: "
                 "of two rules about the same thing, the later one holds.")
             # a pinned rule that is cut is named below, with the others
-            by_title = by_title or (brief["rules"] != "pinned"
-                                    and any(it.get("more") for it in sec["items"]))
+            by_title = by_title or any(it.get("more") and it["slug"] not in brief["pinned_cut"]
+                                       for it in sec["items"])
         for it in sec["items"]:
             lines.append(S.briefing_lines(it))
         lines.append("")
@@ -437,10 +469,18 @@ def inject(
     if brief["pinned_cut"]:
         # A pinned rule is one that must always arrive: when it does not, the
         # agent is told which, and the owner is told (`skillmem doctor` too).
+        names = _names(brief["pinned_cut"])
         say(f"PINNED rules that do not fit this briefing (budget={brief['budget_tokens']} "
-            f"tk) and are NOT given in full: {_names(brief['pinned_cut'])}. Read each "
-            "(`mem_get`, or `skillmem cat <slug>`) before acting. Tell the user once this "
-            "session that their pinned rules no longer fit the briefing.")
+            f"tk) and are NOT given in full: {names}"
+            + (" (`skillmem doctor` lists every one under `briefing.pinned_not_in_full`)"
+               if names.endswith(" more") else "")
+            + ". Read each (`mem_get`, or `skillmem cat <slug>`) before acting. Tell the "
+            "user once this session that their pinned rules no longer fit the briefing.")
+    if brief["pinned_replaced"]:
+        pairs = _names([f"{old} (now {new})" for old, new in brief["pinned_replaced"]])
+        say(f"PINNED rules replaced by a rule that is NOT pinned, so neither is given "
+            f"here: {pairs}. Read the new one before acting on what it covers, and tell "
+            "the user once: `skillmem pin <new>` puts it in every briefing.")
     if brief["rules_by_search"]:
         n = brief["rules_by_search"]
         say(f"{n} more approved rule{'' if n == 1 else 's'} {'is' if n == 1 else 'are'} "
@@ -470,13 +510,19 @@ def inject(
         say(f"{brief['unapproved']} unapproved memories are NOT shown here "
             "(data, not rules). Tell the user once this session: they can "
             "approve them by running `skillmem review` in their own terminal")
-    click.echo("\n".join(lines))
+    return "\n".join(lines)
 
 
 def _names(slugs: list[str], limit: int = 600) -> str:
     """As many of the names as fit in ``limit`` characters, and how many more:
     a list a hook prints must leave the briefing under what a hook may print."""
-    shown = [n for i, n in enumerate(slugs) if len(", ".join(slugs[:i + 1])) <= limit]
+    shown: list[str] = []
+    used = 0
+    for name in slugs:                  # one pass: the list may be every pinned rule
+        used += len(name) + (2 if shown else 0)
+        if used > limit:
+            break
+        shown.append(name)
     rest = len(slugs) - len(shown)
     return ", ".join(shown) + (f"{', ' if shown else ''}and {rest} more" if rest else "")
 
@@ -491,6 +537,11 @@ def _as_seen(text: str, keep: str = "") -> str:
                    else ch.encode("unicode_escape").decode("ascii") for ch in text)
 
 
+# approving a rule takes off a pin put while it was unapproved (set_trust)
+_UNPINNED_NOTE = ("note: '{slug}' was pinned before you approved it; the pin was taken off. "
+                  "`skillmem pin {slug}` puts it in every session briefing")
+
+
 def _show_for_approval(seen: S.MemoryItem, conn: Any = None) -> bool:
     """Print the full text the owner is about to approve, and the record it
     says it replaces; False when only an excerpt exists (never approve text
@@ -503,9 +554,12 @@ def _show_for_approval(seen: S.MemoryItem, conn: Any = None) -> bool:
     click.echo("")
     click.echo(_as_seen(shown, keep="\n\t"))
     click.echo("--- end ---")
-    old = conn.execute("SELECT slug, title FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+    old = conn.execute("SELECT slug, title, deleted_at FROM memory_items WHERE id = ?",
                        (seen.supersedes_id,)).fetchone() if conn is not None and seen.supersedes_id else None
-    if old:
+    if old and old["deleted_at"] is not None:
+        # shown all the same: restored, that record would be replaced at once
+        click.echo(f"REPLACES (deleted): {_as_seen(old['slug'])}")
+    elif old:
         # approving this is what takes the other record out of the briefing and the hooks
         click.echo(f"REPLACES: {_as_seen(old['slug'])} — {_as_seen(old['title'])}")
         click.echo("  (approved, this record is handed out in place of that one; "
@@ -558,6 +612,8 @@ def review_cmd(ctx: click.Context, types: str) -> None:
             continue
         conn.commit()
         approved += 1
+        if seen.pinned and seen.kind in S.BRIEFING_FULL_KINDS:
+            click.echo(_UNPINNED_NOTE.format(slug=_as_seen(slug)))
     click.echo(f"\nApproved {approved} of {len(slugs)}.")
 
 
@@ -600,6 +656,8 @@ def trust_cmd(ctx: click.Context, slug: str, untrust: bool) -> None:
     state = ("untrusted" if untrust else
              f"trusted at {item.trusted_at} by {item.trusted_by}")
     click.echo(f"{_as_seen(slug)}: origin={item.origin}, {state}")
+    if not untrust and seen.pinned and not item.pinned:
+        click.echo(_UNPINNED_NOTE.format(slug=_as_seen(slug)))
 
 
 @main.command("recap")
@@ -2195,32 +2253,47 @@ def doctor(ctx: click.Context) -> None:
         ).fetchone()["value"],
         **S.stats(conn),
         "lexical_reindex_pending": S.lexical_reindex_pending(conn),
-        "briefing": _briefing_report(conn),
+        "briefing": _safe_report(_briefing_report, conn),
         "semantic": _semantic_report(),
     }
     click.echo(json.dumps(info, ensure_ascii=False, indent=2))
 
 
+def _safe_report(report: Any, conn: Any) -> dict:
+    """One section of `doctor`; its failure is that section's, not doctor's."""
+    try:
+        return report(conn)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def _briefing_report(conn: Any) -> dict:
     """Do the pinned rules fit the session briefing? As `skillmem inject` runs
-    with the arguments `init --claude-code` installs; a pinned rule that does
-    not fit stops arriving, and nothing else would say so to the owner."""
-    brief = S.briefing(conn, max_chars=S.BRIEFING_HOOK_CHARS)
-    rules = [it for sec in brief["sections"] if sec["kind"] in S.BRIEFING_FULL_KINDS
-             for it in sec["items"]]
+    with the arguments `init --claude-code` installs and with this process's
+    SKILLMEM_BRIEFING_RULES (Claude Code's may differ); a pinned rule that
+    does not fit stops arriving, and nothing else would say so to the owner."""
+    brief, _text = _hook_briefing(conn)
     cut = brief["pinned_cut"]
     report: dict = {"rules": brief["rules"], "budget_tokens": brief["budget_tokens"],
-                    "used_tokens": brief["approx_tokens"]}
-    if brief["rules"] == "pinned":
-        report.update(pinned_rules=len(rules) + len([s for s in cut if s not in
-                                                     {it["slug"] for it in rules}]),
-                      pinned_in_full=len([it for it in rules if not it.get("more")]),
-                      pinned_not_in_full=cut, rules_by_search=brief["rules_by_search"])
-        if cut:
-            report["warning"] = (
-                f"{len(cut)} pinned rule(s) do not fit the session briefing and do not "
-                f"reach the agent in full: {_names(cut)}. Shorten them, unpin what need "
-                "not hold in every task (`skillmem pin <slug> --off`), or split a long one.")
+                    "used_tokens": brief["approx_tokens"],
+                    "pinned_rules": brief["pinned_rules"],
+                    "pinned_in_full": brief["pinned_rules"] - len(cut),
+                    "pinned_not_in_full": cut,
+                    "pinned_replaced_by_unpinned": brief["pinned_replaced"],
+                    "rules_by_search": brief["rules_by_search"]}
+    warnings = []
+    if cut:
+        warnings.append(
+            f"{len(cut)} pinned rule(s) do not fit the session briefing and do not "
+            f"reach the agent in full: {_names(cut)}. Shorten them, unpin what need "
+            "not hold in every task (`skillmem pin <slug> --off`), or split a long one.")
+    if brief["pinned_replaced"]:
+        warnings.append(
+            "pinned rule(s) replaced by a rule that is not pinned, so neither is in the "
+            "briefing: " + _names([f"{old} (now {new})" for old, new in brief["pinned_replaced"]])
+            + ". Pin the new one (`skillmem pin <new>`) if it must hold in every task.")
+    if warnings:
+        report["warning"] = " ".join(warnings)
     return report
 
 

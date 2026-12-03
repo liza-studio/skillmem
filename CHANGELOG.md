@@ -33,17 +33,43 @@
     approve the record; `skillmem trust`, `skillmem review` and the offer in
     chat show what the record says it replaces before you answer, and a mark
     that changed after you were shown the record fails the approval, as a
-    changed text does. `skillmem write` at a terminal, which approves the
-    text it writes, prints a note when that record carries a mark.
+    changed text does. A mark that points at a deleted record is shown too
+    (restored, that record would be replaced at once). `skillmem write` at a
+    terminal approves the text it writes and not a mark: when it approves a
+    record that was unapproved and carries one, it takes the mark off and
+    says so; a record already approved keeps its mark. The offer in chat
+    leaves out a proposal that an approved record already replaces.
+  - The offer in chat (`pending-rules`) pins "approve" to the version it
+    displayed: the hash it keeps is of the text it read to show, not of the
+    listing made a moment earlier. A rule is offered there only when its
+    text and title as shown, escapes included, fit (1,500 and 300
+    characters); a text of control characters used to pass by its raw length
+    and grow fourfold on screen. The rest go to `skillmem review`.
+  - For callers of the library: `storage.set_trust` takes
+    `expect_supersedes`, the `supersedes_id` the owner was shown. A call that
+    does not pass it approves only a record with no mark; for a record that
+    carries one it raises `MemoryConflict`.
+  - A replaced record is also the last candidate of each signal before the
+    pool of fifty is cut, so replaced records cannot fill the pool and keep
+    the one that holds out of a search. The vector signal's floor on the
+    cosine is asked before that cut.
+  - The mark does not look at projects: an approved record of one project
+    that names a rule of another replaces it everywhere.
   - A record cannot replace itself or a record that already replaces it,
     directly or through others. A chain is fine: every link but the last is
     out.
   - `export-all` writes `supersedes: <slug>` (null when there is none), and
     `import-vault` restores it for a dump that has the key, after every file
-    is in; a dump made before 0.14 leaves the mark as it is. Approval does
-    not travel with a dump, so a restored mark holds once the new record is
-    approved again. A dump naming a record that is not there fails that file
-    in the report; the record itself is imported.
+    is in; a dump made before 0.14 leaves the mark as it is. Every mark that
+    changes is taken off before any is set, so a dump that turns a pair
+    around restores whatever the order of its files, and a mark that cannot
+    be set leaves the record the one it had. `supersedes: null` clears a
+    mark that points at a deleted record too. Approval does not
+    travel with a dump, so a restored mark holds once the new record is
+    approved again. A dump naming a record that is not there lists that file
+    as failed, saying the record itself was imported and its mark was not.
+    As with `pinned`, a dump you import is taken at its word: a file edited
+    to carry `supersedes` marks a record of yours when you import it.
   - Not done: nothing marks a pair by itself. Two rules about the same thing
     with no mark are both handed out, each with its date, as before.
 
@@ -83,13 +109,20 @@
     "рестартовать бота", which the stemmer does not join. The agent can
     still find it by searching; the briefing tells it to.
   - Each call's line in the hook log carries `min_cosine`, `min_words`, the
-    closest cosine among the rules and skills (`best`) and how many records
-    were left out (`weak`): what to choose other values by.
+    closest cosine among the records the search picked (`best`) and how many
+    of them were left out (`weak`): what to choose other values by.
   - Without the embedding model (`MEM_SEMANTIC=0`, no `fastembed`, no model
     in the cache) there is no cosine and the hook shows what ranks first, as
-    before; the log line says `relevance: off:no-embedding`. A record with no
-    embedding is not judged. `tool-recall` is unchanged: its test is the
-    words of the call.
+    before; the log line says `relevance: off:no-embedding` and has no `best`
+    or `weak`. A record with no embedding is not judged, and neither is one
+    whose text changed between the search and the measure. `tool-recall` is
+    unchanged: its test is the words of the call.
+  - The measure is one more read of the records picked (five at most) and
+    one more run of the embedding model on the prompt, which the search
+    already runs once for each of its four queries.
+  - For callers of the library: `storage.closeness(conn, query, slugs)` is
+    the measure, and `recall_skills` now returns each skill's `content_hash`
+    (`skillmem recall --format json` shows it; `mem_recall` does not).
 
 - **The session briefing gives the text of pinned rules only.** Two series of
   24 tasks on one database of 107 rules. With every recent rule's text in the
@@ -109,9 +142,17 @@
     read each before acting and to tell the owner once, and `skillmem doctor`
     has a `briefing` section (`pinned_rules`, `pinned_in_full`,
     `pinned_not_in_full`, `rules_by_search`, a `warning` when something is
-    cut). `doctor` computes it for `inject` with the arguments `init`
-    installs; a hook edited by hand to another `--budget` or `--types` may
-    differ.
+    cut), with `--rules all` as well. When the list of names is cut short the
+    briefing points at `doctor`, which has every one. `doctor` computes it as
+    `inject` does,
+    with the arguments `init` installs and its own environment; a hook
+    edited by hand to another `--budget` or `--types`, or a
+    `SKILLMEM_BRIEFING_RULES` set only for Claude Code, may differ.
+  - The whole briefing stays under what a hook may print. The records
+    stopped at 8,000 characters and each note around them was bounded, but
+    every note at once came to 10,466 on a database made for it, and Claude
+    Code would have shown a preview. Past 9,700 the records give way to the
+    notes, which say what is missing and where to read it.
   - `--rules all`, or `SKILLMEM_BRIEFING_RULES=all` for a hook already
     installed, gives every approved rule as the entry below describes. The
     option wins over the variable; a value that is neither `pinned` nor `all`
@@ -121,8 +162,19 @@
     them: before 0.14 it was 30 titles. Pin what must always arrive. Only the
     owner changes the pin of an approved rule (it is their record), so this
     is done in a terminal, not by the agent.
-  - In the JSON: `rules` (the mode), `rules_by_search` and `pinned_cut`; a
-    pinned rule that is cut is not counted in `omitted`.
+  - A pin now decides what is in every briefing, so approval does not carry
+    one over. An agent can pin a record of its own while it is unapproved;
+    when you approve a rule (`trust`, `review`, the offer in chat, or
+    `skillmem write` over it at a terminal) a pin put before is taken off,
+    and the command says so. Pin it yourself after. Skills keep their pins:
+    a pinned skill is in no briefing.
+  - A pinned rule that is replaced (see `supersede` below) by a rule that is
+    not pinned would leave the briefing without either. The briefing names
+    such pairs and `doctor` warns (`pinned_replaced_by_unpinned`): pin the
+    new rule if it must hold in every task.
+  - In the JSON: `rules` (the mode), `rules_by_search`, `pinned_rules`,
+    `pinned_cut` and `pinned_replaced`; a pinned rule with nothing in the
+    briefing is not counted in `omitted`.
 
 - **With `--rules all` the session briefing carries every approved rule with
   its text.** Not the default: see the entry above. A pilot of

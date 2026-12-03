@@ -751,7 +751,7 @@ def _recall_sections(
     emitted_slugs: list[str] | None = None,
     errors: list[str] | None = None,
     only: set[str] | None = None,
-    weak: Callable[[list[str]], set[str]] | None = None,
+    weak: Callable[[list[dict[str, Any]]], set[str]] | None = None,
     dropped: list[str] | None = None,
 ) -> str:
     """Shared composer for auto-recall / tool-recall: feedback + skills sections.
@@ -829,7 +829,9 @@ def _recall_sections(
         for side, rows, from_trusted in ((fb_t, fb_t_raw, True), (fb_t, fb_u_raw, False),
                                          (sk_t, sk_t_raw, True), (sk_t, sk_u_raw, False)):
             for r in rows:
-                if r["slug"] in emitted or (
+                # replaced since `replaced` was read, or that read failed: the
+                # search says so on the row it fetched
+                if r["slug"] in emitted or r.get("superseded_by") or (
                         side is sk_t and r.get("strength", 0.0) < min_strength):
                     continue
                 emitted.add(r["slug"])
@@ -850,10 +852,10 @@ def _recall_sections(
     # the unapproved side shares ONE budget of rows, not one per kind
     untrusted = untrusted[:max(fb_limit, skills_limit)]
     if weak is not None:
-        picked = [r["slug"] for rows in (trusted_fb, trusted_skills, untrusted) for r in rows]
+        picked = [r for rows in (trusted_fb, trusted_skills, untrusted) for r in rows]
         out = weak(picked) if picked else set()
         if dropped is not None:
-            dropped.extend(slug for slug in picked if slug in out)
+            dropped.extend(r["slug"] for r in picked if r["slug"] in out)
         trusted_fb, trusted_skills, untrusted = (
             [r for r in rows if r["slug"] not in out]
             for rows in (trusted_fb, trusted_skills, untrusted))
@@ -924,6 +926,7 @@ _PENDING_KINDS = ("user", "feedback")
 # A rule longer than this is not shown whole in a status line, and approving
 # text the owner did not see is what INV-01 forbids: those go to `skillmem review`.
 _PENDING_MAX_CHARS = 1500
+_PENDING_MAX_TITLE = 300
 _PENDING_MAX_RULES = 3       # more than this in one reply is a wall; the rest → review
 
 
@@ -1024,18 +1027,31 @@ def pending_rules(ctx: click.Context) -> None:
     rows = conn.execute(
         "SELECT slug, content_hash FROM memory_items WHERE trusted_at IS NULL "
         "AND deleted_at IS NULL AND lifecycle != 'archived' "
+        # not one an approved record already replaces: no hook hands that out
+        f"AND {S._NOT_SUPERSEDED} "
         f"AND kind IN ({','.join('?' * len(_PENDING_KINDS))}) AND updated_at >= ? "
         "ORDER BY updated_at", (*_PENDING_KINDS, int(since))).fetchall()
     pending: list[list[str]] = []
     blocks: list[str] = []
     too_long: list[str] = []
     for slug, content_hash in rows:
+        item = S.get(conn, slug)
+        if item is not None:
+            if item.trusted_at is not None:
+                continue                         # approved since the listing
+            # the version read here is the one shown, and the one "approve"
+            # covers: the listing's hash may be of a text rewritten since
+            content_hash = item.content_hash
         if (slug, content_hash) in offered and slug not in held:
             continue                             # each text is offered once
         offered.add((slug, content_hash))
-        item = S.get(conn, slug)
         body = S.load_body(item) if item else ""
-        if (item is None or S.is_excerpt(item, body) or len(body) > _PENDING_MAX_CHARS
+        # as shown: escapes make a text of control characters several times
+        # its length, and past what a hook may print the owner would see a
+        # preview and approve the rest unseen
+        if (item is None or S.is_excerpt(item, body)
+                or len(_shown(body)) > _PENDING_MAX_CHARS
+                or len(_shown(item.title)) > _PENDING_MAX_TITLE
                 or len(pending) >= _PENDING_MAX_RULES):
             too_long.append(slug)
             continue
@@ -1043,10 +1059,12 @@ def pending_rules(ctx: click.Context) -> None:
         # briefing and the hooks, and "approve" covers the mark as shown
         pending.append([slug, content_hash, item.supersedes_id])
         compact = re.sub(r"\n\s*\n+", "\n", body.strip())    # the words, not the spacing
-        old = conn.execute("SELECT slug FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+        old = conn.execute("SELECT slug, deleted_at FROM memory_items WHERE id = ?",
                            (item.supersedes_id,)).fetchone() if item.supersedes_id else None
+        # a deleted one too: restored, it would be replaced at once
+        gone = " (удалено / deleted)" if old and old["deleted_at"] is not None else ""
         blocks.append(f"[{len(pending)}] {_shown(item.title)}\n{_shown(compact)}"
-                      + (f"\n(заменяет / replaces: {_shown(old['slug'])})" if old else ""))
+                      + (f"\n(заменяет / replaces{gone}: {_shown(old['slug'])})" if old else ""))
     ledger.update(offered=sorted(offered), pending=pending)
     _write_pending(session_id, ledger)
     if not blocks and not too_long:
@@ -1089,17 +1107,25 @@ def _owner_approval(ctx: click.Context, session_id: str, prompt: str) -> bool:
     except Exception:
         return False
     done, failed = [], []
+    unpinned: list[str] = []
     for slug, content_hash, *shown in pending:
         try:
+            before = S.get(conn, slug)
             # an offer written before the mark was shown names none: no mark
-            S.set_trust(conn, slug, trusted=True, by="owner-prompt",
-                        expect_hash=content_hash, owner_prompt=True,
-                        expect_supersedes=shown[0] if shown else None)
+            item = S.set_trust(conn, slug, trusted=True, by="owner-prompt",
+                               expect_hash=content_hash, owner_prompt=True,
+                               expect_supersedes=shown[0] if shown else None)
             conn.commit()
             done.append(slug)
+            if before is not None and before.pinned and item is not None and not item.pinned:
+                unpinned.append(slug)
         except (S.MemoryConflict, S.SealedRecord):
             failed.append(slug)       # changed since shown: not the text approved
     reason = f"✅ skillmem: approved {len(done)}: {', '.join(done)}" if done else ""
+    if unpinned:
+        # the pin was not shown, so it was not approved (set_trust)
+        reason += (f"\nnot pinned (the pin was put before you approved): {', '.join(unpinned)}"
+                   " — `skillmem pin <slug>` puts a rule in every session briefing")
     if failed:
         reason += f"\nchanged since shown, not approved: {', '.join(failed)}"
     # block: the word was for skillmem, the agent has nothing to answer
@@ -1158,8 +1184,8 @@ def _service_message(prompt: str) -> bool:
 # nothing (before: none). The second value was
 # chosen after both halves had been looked at, so these numbers are a
 # description, not a test; a database of other texts may want other values,
-# and the log line carries the closest cosine of each call (`best`) and how
-# many records were taken out (`weak`) to choose them by.
+# and the log line carries the closest cosine among the records the ranking
+# picked (`best`) and how many of them were taken out (`weak`) to choose by.
 AUTO_RECALL_MIN_COSINE = 0.51
 AUTO_RECALL_MIN_WORDS = 0.20
 
@@ -1198,31 +1224,38 @@ def auto_recall(ctx: click.Context) -> None:
     conn = _connect(ctx)
     slugs: list[str] = []
     errors: list[str] = []
-    weak: Callable[[list[str]], set[str]] | None = None
+    weak: Callable[[list[dict[str, Any]]], set[str]] | None = None
     dropped: list[str] = []
     detail: dict[str, Any] = {}
     min_cosine = _env_share("SKILLMEM_AUTO_RECALL_MIN_COSINE", AUTO_RECALL_MIN_COSINE)
     min_words = _env_share("SKILLMEM_AUTO_RECALL_MIN_WORDS", AUTO_RECALL_MIN_WORDS)
     if min_cosine > 0 and min_words > 0:
-        try:
-            cosines = S.query_cosines(conn, query, kinds=("feedback", "skill"))
-        except Exception as exc:        # no measure is not a reason to say nothing
-            errors.append(type(exc).__name__)
-            cosines = None
-        if cosines is None:
-            detail["relevance"] = "off:no-embedding"
-        else:
-            def weak(picked: list[str]) -> set[str]:
-                far = [slug for slug in picked if cosines.get(slug, 1.0) < min_cosine]
-                try:
-                    shares = S.word_shares(conn, query, far) if far else {}
-                except Exception as exc:    # unmeasured is shown, as before
-                    errors.append(type(exc).__name__)
-                    return set()
-                return {slug for slug in far if shares.get(slug, 0.0) < min_words}
+        detail.update(min_cosine=min_cosine, min_words=min_words)
 
-            detail.update(min_cosine=min_cosine, min_words=min_words,
-                          best=round(max(cosines.values(), default=0.0), 2))
+        def weak(picked: list[dict[str, Any]]) -> set[str]:
+            """Of the records the ranking picked, the ones far from the prompt
+            by both measures. Measured on the rows as they are now: a record
+            whose text changed since the search read it is not judged."""
+            try:
+                near = S.closeness(conn, query, [r["slug"] for r in picked])
+            except Exception as exc:        # unmeasured is shown, as before
+                errors.append(type(exc).__name__)
+                near = None
+            if near is None:
+                detail.update(relevance="off:no-embedding")
+                return set()
+            out: set[str] = set()
+            best = None
+            for r in picked:
+                m = near.get(r["slug"])
+                if m is None or m["cosine"] is None or m["content_hash"] != r.get("content_hash"):
+                    continue
+                best = m["cosine"] if best is None else max(best, m["cosine"])
+                if m["cosine"] < min_cosine and m["words"] < min_words:
+                    out.add(r["slug"])
+            if best is not None:
+                detail.update(best=round(best, 2))
+            return out
     context = _recall_sections(
         conn, query, seen=set(), errors=errors,
         skills_limit=2, fb_limit=3, body_chars=400,
@@ -1231,7 +1264,7 @@ def auto_recall(ctx: click.Context) -> None:
         budget=1500 + 3 * _DAY_CHARS,
         emitted_slugs=slugs, weak=weak, dropped=dropped,
     )
-    if weak is not None:
+    if weak is not None and "relevance" not in detail:
         detail["weak"] = len(dropped)
     _append_seen(session_id, slugs)
     _append_shown(session_id, slugs)

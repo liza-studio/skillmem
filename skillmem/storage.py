@@ -1320,22 +1320,24 @@ def _valid_visibility(visibility: str | None) -> str:
     return v
 
 
-_UNSEEN: Any = object()
-
-
 def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
               by: str = "owner", expect_hash: str | None = None,
               expect_kind: str | None = None,
-              expect_supersedes: Any = _UNSEEN,
+              expect_supersedes: int | None = None,
               owner_prompt: bool = False) -> MemoryItem | None:
     """Grant or withdraw the owner's approval, the owner's act either way.
 
     Approval is pinned to what the owner just read (INV-01): `expect_hash` and
     `expect_kind` are compared under the lock, so a rewrite or a relabel that
     lands between the read and the approval fails instead of being approved.
-    So is `expect_supersedes`, the `supersedes_id` the owner was shown (null
-    too): approving a record is what makes its "replaces" mark hold, and one
-    set after the owner looked would take a rule of theirs out unseen.
+    So is `expect_supersedes`, the `supersedes_id` the owner was shown:
+    approving a record is what makes its "replaces" mark hold, and one set
+    after the owner looked would take a rule of theirs out unseen. A caller
+    that names none showed none, so a record that carries a mark is approved
+    only by a caller that says it showed that mark. A pin on a rule is not
+    shown at approval, so approving an unapproved rule takes its pin off: or
+    an agent would pin its own proposal and have it in every briefing the
+    moment its words were approved.
     An archived record is refused: it would sit approved and out of every read.
 
     ``owner_prompt`` is the second owner signal: the UserPromptSubmit hook saw
@@ -1348,8 +1350,8 @@ def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
                            f"owner's act; it needs a person at a terminal")
     with tx(conn):     # one step: read, check the text, write
         row = conn.execute(
-            "SELECT id, content_hash, kind, lifecycle, supersedes_id FROM memory_items "
-            "WHERE slug = ? AND deleted_at IS NULL",
+            "SELECT id, content_hash, kind, lifecycle, supersedes_id, trusted_at "
+            "FROM memory_items WHERE slug = ? AND deleted_at IS NULL",
             (slug,),
         ).fetchone()
         if not row:
@@ -1361,15 +1363,17 @@ def set_trust(conn: sqlite3.Connection, slug: str, *, trusted: bool,
             )
         if trusted and ((expect_hash is not None and row["content_hash"] != expect_hash)
                         or (expect_kind is not None and row["kind"] != expect_kind)
-                        or (expect_supersedes is not _UNSEEN
-                            and row["supersedes_id"] != expect_supersedes)):
+                        or row["supersedes_id"] != expect_supersedes):
             raise MemoryConflict(
-                f"'{slug}' changed since you read it; review it again "
-                f"(`skillmem cat {slug}`) before approving"
+                f"'{slug}' changed since you read it, or says it replaces a record "
+                f"you were not shown; review it again (`skillmem trust {slug}` "
+                f"shows both) before approving"
             )
         if trusted:
             conn.execute("UPDATE memory_items SET trusted_at = ?, trusted_by = ?, "
                          "owner_seal = 1 WHERE id = ?", (_now(), by, row["id"]))
+            if row["trusted_at"] is None and row["kind"] in BRIEFING_FULL_KINDS:
+                conn.execute("UPDATE memory_items SET pinned = 0 WHERE id = ?", (row["id"],))
         else:
             conn.execute("UPDATE memory_items SET trusted_at = NULL, trusted_by = NULL "
                          "WHERE id = ?", (row["id"],))
@@ -1506,6 +1510,7 @@ def upsert(
                 "duplicate-candidates:" + json.dumps(conflicts, ensure_ascii=False))
 
     owner = _owner(surface)
+    took_off: dict[str, Any] = {}
     with tx(conn):
         row = conn.execute("SELECT * FROM memory_items WHERE slug = ?",
                            (item.slug,)).fetchone()
@@ -1545,6 +1550,15 @@ def upsert(
             if not changed:
                 item.__dict__.update(MemoryItem.from_row(row).__dict__)
                 return item
+            # what this approval did not carry over (_resolve), for the caller
+            # to say: read here, under the write lock (INV-05)
+            if changed.get("supersedes_id", 0) is None:
+                old = conn.execute(
+                    "SELECT slug FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+                    (row["supersedes_id"],)).fetchone()
+                took_off["supersedes"] = old["slug"] if old else None
+            if changed.get("pinned", 1) == 0:
+                took_off["pinned"] = True
             if not same_text:
                 _append_history(conn, row, now, actor or item.agent,
                                 reason or "force overwrite")
@@ -1564,6 +1578,8 @@ def upsert(
         if not same_text:
             _set_embedding(conn, stored["id"], item.title, full_body, content_hash)
     item.__dict__.update(MemoryItem.from_row(stored).__dict__)
+    if took_off:
+        item.took_off = took_off          # not a column: what the write removed
     return item
 
 
@@ -1674,6 +1690,17 @@ def _resolve(conn: sqlite3.Connection, item: MemoryItem, row: Any, named: set[st
             row is None or "kind" in named or row["trusted_at"] is not None):
         if row is None or not same_text or row["trusted_at"] is None:
             new.update(trusted_at=now, trusted_by="cli-tty")
+            # The words written are approved, and nothing else the record
+            # carried while it was unapproved: not what it says it replaces
+            # (approved, that takes a rule out of every channel) and not a
+            # pin on a rule (approved, that puts it in every briefing). The
+            # owner was shown neither here (INV-01); `supersede` and `pin`
+            # set them again.
+            if row is not None and row["trusted_at"] is None:
+                if row["supersedes_id"] is not None:
+                    new["supersedes_id"] = None
+                if row["pinned"] and eff("kind") in BRIEFING_FULL_KINDS:
+                    new["pinned"] = 0
     elif row is None or not same_text or eff("kind") != row["kind"]:
         new.update(trusted_at=None, trusted_by=None)
     # The seal is minted only with the owner at a terminal (INV-02) and never
@@ -2242,7 +2269,8 @@ def _bm25_ids(
     """Lexical candidate ids, best-first, from the stemmed FTS5 index.
 
     ``pool=None`` returns every match (a visibility-filtered caller ranks
-    once and takes what it may see)."""
+    once and takes what it may see). A record that an approved one replaces
+    is a candidate after every other."""
     # Excluding kinds AFTER the candidate pool would drop the answer: the pool is
     # capped, so a wall of session recaps can fill it and hide every skill.
     clause, filters = _rank_filter(kind, project, exclude_kinds, "m.")
@@ -2251,7 +2279,7 @@ def _bm25_ids(
         FROM mem_fts_stem
         JOIN memory_items m ON m.id = mem_fts_stem.rowid
         WHERE mem_fts_stem MATCH ? AND {clause}
-        ORDER BY r
+        ORDER BY m.id IN (SELECT n.supersedes_id FROM memory_items n WHERE {_REPLACEMENT}), r
         LIMIT ?
     """
     params: list[Any] = [_escape_fts(query), *filters, -1 if pool is None else pool]
@@ -2300,27 +2328,36 @@ def _vector_ids(
     ids = [r["id"] for r in rows]
     mat = np.stack([np.frombuffer(r["embedding"], dtype="float32") for r in rows])
     sims = mat @ q                       # both sides pre-normalized -> cosine
-    order = np.argsort(-sims) if pool is None else np.argsort(-sims)[:pool]
-    return [ids[int(i)] for i in order if float(sims[int(i)]) >= _MIN_COSINE]
+    order = [int(i) for i in np.argsort(-sims) if float(sims[int(i)]) >= _MIN_COSINE]
+    # as in _bm25_ids: a replaced record is a candidate after every other, or
+    # fifty of them would fill the pool and keep out the one that holds. The
+    # floor is asked first: fifty weak neighbours ahead of a replaced record
+    # would fill the pool, be dropped, and leave the search empty.
+    old = _superseded_ids(conn)
+    if old:
+        order = [i for i in order if ids[i] not in old] + [i for i in order if ids[i] in old]
+    return [ids[i] for i in (order if pool is None else order[:pool])]
 
 
-def query_cosines(
-    conn: sqlite3.Connection,
-    query: str,
-    *,
-    kinds: tuple[str, ...],
-) -> dict[str, float] | None:
-    """How close ``query`` is to each live row of ``kinds``: slug -> cosine,
-    for the rows that have an embedding of the model's width. ``None`` when
-    the query cannot be embedded (no model, MEM_SEMANTIC=0, inside a caller's
-    transaction): there is no measure then, which is not "far from all".
+def closeness(conn: sqlite3.Connection, query: str,
+              slugs: Iterable[str]) -> dict[str, dict[str, Any]] | None:
+    """How close ``query`` is to each of the records ``slugs``, by two measures:
+    ``cosine`` of the query and the record's embedding (``None`` for a record
+    with no embedding of the model's width), and ``words``, the share of the
+    query's distinct words (stems of three letters and more) the record holds
+    in its lexical index: title, text, tags and topics. ``content_hash`` is
+    the text both were made of, for a caller holding the row from another read.
+
+    ``None`` when the query cannot be embedded (no model, MEM_SEMANTIC=0,
+    inside a caller's transaction): the share of words alone falls with the
+    length of the query, which is no measure.
 
     The fused ranking (RRF) has an order and no scale: its first place looks
-    the same whether the record answers the prompt or merely shares a word
+    the same whether the record answers the query or merely shares a word
     with it. A caller that must stay silent on a weak match asks here."""
     from . import embed as _embed
 
-    if conn.in_transaction or not kinds:
+    if conn.in_transaction:
         return None
     qb = _embed.pack_query(query)
     if qb is None:
@@ -2329,29 +2366,24 @@ def query_cosines(
         import numpy as np
     except Exception:
         return None
-    clause, params = _rank_filter()
-    rows = conn.execute(
-        "SELECT slug, embedding FROM memory_items WHERE embedding IS NOT NULL "
-        f"AND {clause} AND kind IN ({','.join('?' * len(kinds))})",
-        [*params, *kinds]).fetchall()
-    q = np.frombuffer(qb, dtype="float32")
-    return {r["slug"]: float(np.frombuffer(r["embedding"], dtype="float32") @ q)
-            for r in rows if len(r["embedding"]) == len(qb)}
-
-
-def word_shares(conn: sqlite3.Connection, query: str, slugs: Iterable[str]) -> dict[str, float]:
-    """The share of the query's distinct words (stems of three letters and
-    more) that each of the records ``slugs`` holds in its lexical index:
-    title, text, tags and topics. Empty for a query with no such word."""
-    stems = {s for s in map(_stem_word, _WORD_RE.findall(query)) if len(s) >= 3}
     slugs = list(dict.fromkeys(slugs))
-    if not stems or not slugs:
+    if not slugs:
         return {}
-    rows = conn.execute(
-        "SELECT slug, stemmed FROM memory_items "
-        f"WHERE slug IN ({','.join('?' * len(slugs))})", slugs).fetchall()
-    return {r["slug"]: len(stems.intersection((r["stemmed"] or "").split())) / len(stems)
-            for r in rows}
+    stems = {s for s in map(_stem_word, _WORD_RE.findall(query)) if len(s) >= 3}
+    q = np.frombuffer(qb, dtype="float32")
+    out: dict[str, dict[str, Any]] = {}
+    for r in conn.execute(
+            "SELECT slug, content_hash, embedding, stemmed FROM memory_items "
+            f"WHERE slug IN ({','.join('?' * len(slugs))})", slugs):
+        blob = r["embedding"]
+        out[r["slug"]] = {
+            "cosine": (float(np.frombuffer(blob, dtype="float32") @ q)
+                       if blob is not None and len(blob) == len(qb) else None),
+            "words": (len(stems.intersection((r["stemmed"] or "").split())) / len(stems)
+                      if stems else 0.0),
+            "content_hash": r["content_hash"],
+        }
+    return out
 
 
 def _keep_visible(
@@ -2652,9 +2684,12 @@ def briefing(
 
     ``rules`` (``briefing_rules``): by default only the pinned rules are
     given. An approved rule that is not pinned gives neither text nor title
-    and is counted in ``rules_by_search``; a pinned rule whose text is not
-    here (a title stands for it, or nothing does) is named in ``pinned_cut``
-    and is not counted in ``omitted``. "all" gives every approved rule.
+    and is counted in ``rules_by_search``. "all" gives every approved rule.
+    Either way a pinned rule whose text is not here (a title stands for it,
+    or nothing does) is named in ``pinned_cut``, of ``pinned_rules`` in all;
+    one with nothing here is not counted in ``omitted`` as well.
+    ``pinned_replaced`` pairs each pinned rule with the record that replaces
+    it when that record is not pinned (twenty at most): neither is given.
 
     For rules the cut is the budget: it used to be 30 rows a kind whatever the
     budget, with the rows past it not counted. ``per_kind_limit`` limits the
@@ -2673,6 +2708,7 @@ def briefing(
     unapproved = 0
     mode = briefing_rules(rules)
     rules_by_search = 0
+    pinned_rules = 0
     pinned_cut: list[str] = []
 
     kinds = list(dict.fromkeys(kinds))    # `--types feedback,feedback` printed every rule twice
@@ -2702,25 +2738,28 @@ def briefing(
         # of a few.) The length compared is the stored one; the printed one
         # drops blank lines, so a text of mostly blank lines may get a title.
         rows = conn.execute(
-            "SELECT id, slug, title, updated_at, "
+            "SELECT id, slug, title, updated_at, pinned, "
             "body_path IS NOT NULL "
             "OR length(trim(body, char(32, 9, 10, 13))) > 0 AS has_text, "
             "CASE WHEN body_path IS NULL AND typeof(body) = 'text' "
             "THEN length(body) END AS chars "
             f"{approved} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?",
-            # every pinned rule is walked: the ones a limit cuts are named too
-            (kind, -1 if pinned_only else limit),
+            # every pinned rule is walked, and they come first: the ones the
+            # budget or a row limit cuts are named too
+            (kind, -1 if full else limit),
         )
         entries: list[dict[str, Any]] = []
         unlisted = 0
         for r in rows:
             left = char_budget - used
-            if pinned_only and (left < _BRIEFING_MIN_LINE or 0 <= limit <= len(entries)):
+            pin = full and bool(r["pinned"])
+            pinned_rules += pin
+            if left < _BRIEFING_MIN_LINE or (full and 0 <= limit <= len(entries)):
+                if not pin:
+                    break                             # not one more line fits
                 pinned_cut.append(r["slug"])
                 unlisted += 1
                 continue
-            if left < _BRIEFING_MIN_LINE:
-                break                                 # not one more line fits
             entry: dict[str, Any] = {"slug": r["slug"], "title": r["title"]}
             if full:
                 entry["updated"] = day_of(r["updated_at"])
@@ -2743,13 +2782,13 @@ def briefing(
             else:
                 cost = len(briefing_lines(entry)) + 1
                 if cost > left:
-                    if pinned_only:
+                    if pin:
                         pinned_cut.append(r["slug"])
                         unlisted += 1
                     continue                          # counted below; a shorter one may fit
                 if full and r["has_text"]:
                     entry["more"] = True              # a title standing for a text
-                    if pinned_only:
+                    if pin:
                         pinned_cut.append(r["slug"])
             entries.append(entry)
             used += cost
@@ -2773,6 +2812,20 @@ def briefing(
         tuple(kinds),
     ).fetchall()] if kinds else []
 
+    # A pinned rule that a rule which is not pinned replaces: neither is in
+    # the briefing, and the rule that had to hold in every task stops arriving
+    # without a word. Named, for the agent to read and the owner to pin.
+    full_kinds = [k for k in kinds if k in BRIEFING_FULL_KINDS]
+    pinned_replaced = [[r[0], r[1]] for r in conn.execute(
+        "SELECT o.slug, n.slug FROM memory_items n "
+        "JOIN memory_items o ON o.id = n.supersedes_id "
+        f"WHERE {_REPLACEMENT} AND n.pinned = 0 AND o.pinned = 1 "
+        "AND o.deleted_at IS NULL AND o.lifecycle != 'archived' "
+        "AND o.trusted_at IS NOT NULL "
+        f"AND o.kind IN ({','.join('?' * len(full_kinds))}) "
+        f"AND n.{_NOT_SUPERSEDED} ORDER BY o.updated_at DESC, o.id DESC LIMIT 20",
+        full_kinds)] if full_kinds else []
+
     return {
         "sections": sections,
         "approx_tokens": used // _CHARS_PER_TOKEN,
@@ -2782,7 +2835,9 @@ def briefing(
         "budget_tokens": char_budget // _CHARS_PER_TOKEN,
         "rules": mode,
         "rules_by_search": rules_by_search,
+        "pinned_rules": pinned_rules,
         "pinned_cut": pinned_cut,
+        "pinned_replaced": pinned_replaced,
     }
 
 
@@ -3449,8 +3504,8 @@ def recall_skills(
     ranked_ids = _keep_visible(conn, _superseded_last(conn, sorted(
         fused, key=lambda i: -fused[i] * (1.0 + strength_by_id.get(i, 0.0) * SKILL_STRENGTH_COEF)
     )), visible, limit)
-    replaced = _superseded_ids(conn)
     fetched = _fetch_live(conn, ranked_ids, visible, kind="skill")
+    replaced = _superseded_ids(conn)      # after the rows, as search reads them
     rows = [fetched[i] for i in ranked_ids if i in fetched]
     now = _now()
     results: list[dict[str, Any]] = []
@@ -3471,6 +3526,8 @@ def recall_skills(
             "trusted_at": row["trusted_at"],
             "kind": row["kind"],
             "tags": _parse_json_list(row["tags"]),
+            # the text this row was read with, for a caller that measures it (closeness)
+            "content_hash": row["content_hash"],
         }
         if row["id"] in replaced:
             d["superseded_by"] = replaced[row["id"]]
