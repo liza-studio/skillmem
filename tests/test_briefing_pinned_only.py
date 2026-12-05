@@ -4,7 +4,8 @@ Two series of 24 tasks: a briefing of every recent rule's text delivered the
 rule a task needed and, beside it, rules the task did not ask for, which the
 agent then applied out of place. A rule that must hold in every task is the
 one the owner pinned; the rest are found by search, and the briefing says how
-many there are.
+many there are. (Since the rules index the default mode is "index": the same
+briefing, whose line about the rest names the index; "pinned" is this one.)
 """
 
 from __future__ import annotations
@@ -67,10 +68,15 @@ def test_an_unpinned_rule_gives_neither_text_nor_title_and_is_counted(conn):
     brief = S.briefing(conn)
     assert brief["rules_by_search"] == 3
     assert brief["omitted"] == 0          # not shown by design is not "did not fit"
-    out = _inject()
+    out = _inject("--rules", "pinned")
     assert "UNPINNED-TEXT" not in out and "sometimes-" not in out
     line = [ln for ln in out.splitlines() if "3 more approved rules" in ln]
     assert len(line) == 1 and "mem_search" in line[0] and "skillmem search" in line[0]
+    # by default the same count, and the line names the rules index instead
+    out = _inject()
+    assert "UNPINNED-TEXT" not in out and "sometimes-" not in out
+    line = [ln for ln in out.splitlines() if "3 more approved rules" in ln]
+    assert len(line) == 1 and "mem_index" in line[0]
 
 
 def test_no_pinned_rule_leaves_the_count_line_alone(conn, memhome):
@@ -187,7 +193,8 @@ def test_the_json_carries_the_new_fields(conn, memhome):
     _rule(conn, "always", pinned=True)
     _rule(conn, "sometimes")
     parsed = json.loads(_inject("--format", "json"))
-    assert parsed["rules"] == "pinned"
+    assert parsed["rules"] == "index"          # the default: "pinned" and an index beside it
+    assert json.loads(_inject("--format", "json", "--rules", "pinned"))["rules"] == "pinned"
     assert parsed["rules_by_search"] == 1 and parsed["pinned_cut"] == []
 
 

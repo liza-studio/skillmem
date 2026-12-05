@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **An index of every approved rule at the start of a session.** The briefing
+  gives the text of the pinned rules; of the others the agent was told a count
+  and to search. In a series of 981 runs a rule the task did not name (how an
+  answer is to be written, what to do before a kind of file is edited) reached
+  the agent in neither way. Now:
+  - A new SessionStart hook, `skillmem hook rules-index`, prints one line for
+    each approved rule, pinned or not: the record's number and its title, in
+    title order, and a note that a title is not the rule. No texts, no
+    unapproved records, no rule that an approved record replaces. It is a
+    hook of its own because the briefing alone is near the 10,000 characters
+    Claude Code lets a hook print. `skillmem init` installs it; an
+    installation made before needs `skillmem init` once more.
+  - An index over 9,500 characters goes in parts: `init` installs the hook
+    three times (`--page 2`, `--page 3`) and each prints its part, about 680
+    rules in all. Each hook of an event has its own limit of 10,000
+    characters (measured on Claude Code 2.1.318). Asked instead to call a
+    tool for a long index, the agent did not call it in four probe runs of
+    four.
+  - What three parts cannot hold is read with the new tool `mem_index`, in
+    pages of 20,000 characters (`offset`); the last part says from where.
+  - `mem_get` reads a record by `id`, the number in the index, as well as by
+    slug.
+  - `SKILLMEM_BRIEFING_RULES` has a third value, `index`, and it is the
+    default. `pinned` is the briefing as it was, without the index; `all` is
+    unchanged. The briefing's line about the other rules names the index
+    instead of "found by search only". The variable is what the new hook
+    reads; the option `--rules` of `inject` changes the briefing only.
+  - The index costs tokens in every request of the session: about 40
+    characters a rule. What it gives and what it costs is being measured.
+
 - **What a hook hands over says that the owner's current message comes
   first.** One line, with the output of `auto-recall` and `tool-recall` and at
   the top of a session briefing that has records in it: "What the owner says

@@ -54,8 +54,8 @@ with tempfile.TemporaryDirectory(prefix="skillmem-smoke-") as home:
             send(dict(method="notifications/initialized", params={}))
             send(dict(id=2, method="tools/list", params={}))
             tools = receive(2)["tools"]
-            assert len(tools) == 9, tools
-            print(f"PASS {'local' if local else 'docker'}: initialize + tools/list returned 9 tools (stdin open)")
+            assert len(tools) == 10, tools
+            print(f"PASS {'local' if local else 'docker'}: initialize + tools/list returned 10 tools (stdin open)")
         except BaseException:
             errors.seek(0)
             print(errors.read(), file=sys.stderr)

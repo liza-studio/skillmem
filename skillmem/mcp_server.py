@@ -1,10 +1,11 @@
-"""MCP stdio server exposing skillmem as 9 tools.
+"""MCP stdio server exposing skillmem as 10 tools.
 
 Tools:
     mem_search    — hybrid full-text search (FTS5 BM25 + optional vector recall)
-    mem_get       — fetch a memory by slug (with history + links)
+    mem_get       — fetch a memory by slug or id (with history + links)
     mem_write     — insert a new memory (refuses silent overwrites)
     mem_update    — update an existing memory (requires reason)
+    mem_index     — every approved rule by title, one line a rule
     mem_list      — list memories by kind/project, most-recent first
     mem_learn     — record an after-action skill (trigger/steps/outcome/lessons)
     mem_recall    — find relevant skills for a task, strength-weighted
@@ -104,14 +105,42 @@ def _tool_search(args: dict[str, Any]) -> list[TextContent]:
     return _ok({"count": len(summary), "results": summary})
 
 
+def _record_id(number: Any) -> int | None:
+    """The number a line of the rules index starts with, as an id; None for
+    anything else."""
+    if isinstance(number, bool) or not isinstance(number, (int, str)):
+        return None
+    digits = str(number).strip()
+    # digits as the index prints them: int() also reads "1_2", "+5" and "١٢"
+    return int(digits) if digits.isascii() and digits.isdigit() and len(digits) < 19 else None
+
+
 def _tool_get(args: dict[str, Any]) -> list[TextContent]:
     slug = args.get("slug")
+    wanted = None
+    if str(args.get("id") if args.get("id") is not None else "").strip():
+        # (an optional field a model left empty is no number)
+        named = str(args["id"])[:40]
+        wanted = _record_id(args["id"])
+        row = None if wanted is None else _shared_conn().execute(
+            "SELECT slug FROM memory_items WHERE id = ? AND deleted_at IS NULL",
+            (wanted,)).fetchone()
+        if row is None:
+            return _err(f"not found: id {named}")
+        if slug and slug != row["slug"]:
+            return _err(f"id {named} is not the record with slug {str(slug)[:80]}: give one")
+        slug = row["slug"]
     if not slug:
-        return _err("slug is required")
+        return _err("slug or id is required")
     record = S.read_record(_shared_conn(), slug,
                            with_history=bool(args.get("include_history")))
+    # the row read is the one asked for: between the two reads the record
+    # may have been deleted and its slug taken by another
+    if record and wanted is not None and record["item"].id != wanted:
+        record = None
     if not record:
-        return _err(f"not found: {slug}")
+        return _err(f"not found: id {named}" if wanted is not None
+                    else f"not found: {str(slug)[:200]}")
     from .hooks import frame_for_model, frame_history
     item = record["item"]
     payload = item.to_dict()
@@ -124,6 +153,23 @@ def _tool_get(args: dict[str, Any]) -> list[TextContent]:
     if args.get("include_history"):
         payload["history"] = [frame_history(h) for h in record["history"]]
     return _ok(payload)
+
+
+def _tool_index(args: dict[str, Any]) -> list[TextContent]:
+    """Plain lines, not JSON: the index is read whole, and every quote and
+    brace around five hundred titles is paid for in each later request."""
+    index = S.rules_index(_shared_conn(), offset=args.get("offset") or 0,
+                          max_chars=S.INDEX_PAGE_CHARS)
+    total, lines = index["total"], index["lines"]
+    if not total:
+        return [TextContent(type="text", text="No approved rules in memory.")]
+    first = index["offset"] + 1
+    head = (f"Approved rules {first}-{index['offset'] + len(lines)} of {total}, by title: "
+            "number, title. Read a rule with mem_get id=<number>."
+            if lines else f"No rules from offset {index['offset']}: there are {total}.")
+    tail = ([f"{total - index['next_offset']} more: mem_index offset={index['next_offset']}"]
+            if index["next_offset"] is not None else [])
+    return [TextContent(type="text", text="\n".join([head, *lines, *tail]))]
 
 
 def _tool_list(args: dict[str, Any]) -> list[TextContent]:
@@ -435,7 +481,8 @@ TOOLS: list[Tool] = [
     Tool(
         name="mem_get",
         description=(
-            "Fetch one memory by slug: full body, provenance (origin, agent, "
+            "Fetch one memory by slug, or by `id` (the number a line of the rules "
+            "index starts with): full body, provenance (origin, agent, "
             "timestamps, source session), approval state, wikilinks in and out, and "
             "`supersedes` / `superseded_by`: the slug this record says it replaces, and "
             "the slug of the approved record that replaces this one (read that one "
@@ -450,9 +497,25 @@ TOOLS: list[Tool] = [
             "type": "object",
             "properties": {
                 "slug": {"type": "string"},
+                "id": {"type": ["integer", "string"],
+                       "description": "Instead of slug: the record's number."},
                 "include_history": {"type": "boolean", "default": False},
             },
-            "required": ["slug"],
+        },
+    ),
+    Tool(
+        name="mem_index",
+        description=(
+            "The index of the owner's approved rules: one line a rule, its number "
+            "and title, in title order. Read-only. No texts: read a rule with "
+            "mem_get id=<number> before acting on what it covers. A long index "
+            "comes in pages; the last line says the `offset` of the next. A page "
+            "is a position in the list as it is now: rules changed between two "
+            "calls may be repeated or missed."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {"offset": {"type": ["integer", "string"], "default": 0}},
         },
     ),
     Tool(
@@ -699,6 +762,7 @@ for _tool in TOOLS:
 TOOL_HANDLERS = {
     "mem_search": _tool_search,
     "mem_get": _tool_get,
+    "mem_index": _tool_index,
     "mem_list": _tool_list,
     "mem_write": _tool_write,
     "mem_update": _tool_update,

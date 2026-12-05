@@ -2650,12 +2650,15 @@ _BRIEFING_MIN_LINE = len("- [a] b\n")
 # pinned, the rest counted and left to search; "all" — every approved rule,
 # pinned and newest first, while the budget lasts. Two series of 24 tasks: the
 # second delivered the rule a task needed and, beside it, rules the task did
-# not ask for, and the agent applied those out of place. SKILLMEM_BRIEFING_RULES.
-BRIEFING_RULES = ("pinned", "all")
+# not ask for, and the agent applied those out of place. "index" is "pinned"
+# with an index beside it (`rules_index`): every approved rule by title, the
+# text read on request. A series of 981 runs: a rule the task did not name
+# reached the agent in neither of the other two. SKILLMEM_BRIEFING_RULES.
+BRIEFING_RULES = ("index", "pinned", "all")
 
 
 def briefing_rules(value: str | None = None) -> str:
-    """The mode asked for, else the environment's, else "pinned"."""
+    """The mode asked for, else the environment's, else "index"."""
     for given in (value, os.environ.get("SKILLMEM_BRIEFING_RULES")):
         mode = (given or "").strip().lower()
         if mode in BRIEFING_RULES:
@@ -2684,7 +2687,8 @@ def briefing(
 
     ``rules`` (``briefing_rules``): by default only the pinned rules are
     given. An approved rule that is not pinned gives neither text nor title
-    and is counted in ``rules_by_search``. "all" gives every approved rule.
+    and is counted in ``rules_by_search`` ("index" and "pinned" alike: the
+    index is not part of the briefing). "all" gives every approved rule.
     Either way a pinned rule whose text is not here (a title stands for it,
     or nothing does) is named in ``pinned_cut``, of ``pinned_rules`` in all;
     one with nothing here is not counted in ``omitted`` as well.
@@ -2718,7 +2722,7 @@ def briefing(
 
     for kind in ordered:
         full = kind in BRIEFING_FULL_KINDS
-        pinned_only = full and mode == "pinned"
+        pinned_only = full and mode != "all"
         limit = (per_kind_limit if per_kind_limit and per_kind_limit > 0
                  else -1 if full else _BRIEFING_TITLE_ROWS)
         # approved records only: the briefing has no room for a frame (INV-07)
@@ -2839,6 +2843,88 @@ def briefing(
         "pinned_cut": pinned_cut,
         "pinned_replaced": pinned_replaced,
     }
+
+
+# A page of the index as `mem_index` returns it, in characters: about 500
+# rules with titles of 35 characters. (Claude Code warns about a tool's output
+# by tokens, 10,000 of them; how many tokens 20,000 characters make depends on
+# the script, and was not measured.) A title longer than a line is cut: the
+# index is a list, and one record must not take a page of it; no more of a
+# title than `_INDEX_TITLE_READ` bytes is read from the database at all.
+INDEX_PAGE_CHARS = 20_000
+INDEX_LINE_CHARS = 160
+_INDEX_TITLE_READ = 4_000
+
+
+def _index_title(title: Any) -> str:
+    """A title on one line: a line break, a control or a format character (an
+    escape, a direction override) becomes a space, runs of spaces one. Bytes
+    are what the index reads: a title that is not UTF-8 costs its rule some
+    characters, read as text it cost the session the whole index."""
+    if isinstance(title, bytes):
+        cut = len(title) >= _INDEX_TITLE_READ
+        title = title.decode("utf-8", errors="replace")
+        if cut:
+            title = title.rstrip("\ufffd")       # the character the cut fell in
+    return " ".join("".join(
+        ch if ch.isprintable() else " " for ch in str(title or "")).split())
+
+
+def rules_index(
+    conn: sqlite3.Connection,
+    *,
+    offset: int = 0,
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Every approved rule on a line of its own: the record's id and its title.
+
+    The rules are the ones a briefing may give (``BRIEFING_FULL_KINDS``,
+    approved, live, not archived, not replaced by an approved record), pinned
+    or not, in the order of their titles (of the first 4,000 bytes of one),
+    so rules about one thing stand together and a change of a rule's text
+    moves nothing. No text and no slug: the id is what `mem_get` reads a
+    rule by, and costs a line less.
+
+    ``lines`` holds the rules from ``offset`` on, while they fit ``max_chars``
+    (each line counted with its line break; one line at least, so a page
+    always moves on); ``next_offset`` is where the next page starts, or None.
+    ``total`` counts every rule of the index. A page is a position in the
+    list as it is when asked for: a rule approved, deleted or retitled
+    between two pages may be given twice or missed. Every call reads and
+    sorts the titles of all the rules: the cost grows with their number, not
+    with the page (2,000 rules: about 20 ms).
+    """
+    marks = ",".join("?" * len(BRIEFING_FULL_KINDS))
+    rows = conn.execute(
+        # as bytes: of a text, substr and length stop at a NUL, and a title
+        # that is not UTF-8 raises when read
+        f"SELECT id, CAST(slug AS BLOB) AS slug, "
+        f"substr(CAST(title AS BLOB), 1, {_INDEX_TITLE_READ}) AS title FROM memory_items "
+        f"WHERE kind IN ({marks}) AND deleted_at IS NULL AND trusted_at IS NOT NULL "
+        f"AND lifecycle != 'archived' AND {_NOT_SUPERSEDED}", BRIEFING_FULL_KINDS).fetchall()
+    entries = []
+    for r in rows:
+        title = _index_title(r["title"]) or _index_title(r["slug"])
+        key = title.casefold()              # the order is the title's, not the cut line's
+        if len(title) > INDEX_LINE_CHARS:
+            title = title[:INDEX_LINE_CHARS].rstrip() + "…"
+        entries.append((key, r["id"], title))
+    entries.sort()
+    try:
+        offset = max(0, int(offset))
+    except (TypeError, ValueError, OverflowError):
+        offset = 0
+    lines: list[str] = []
+    used = 0
+    for _, rid, title in entries[offset:]:
+        line = f"{rid} {title}"
+        if lines and max_chars is not None and used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    end = offset + len(lines)
+    return {"total": len(entries), "offset": offset, "lines": lines,
+            "next_offset": end if end < len(entries) else None}
 
 
 # --------------------------------------------------------------------------- #

@@ -386,10 +386,13 @@ def rm(ctx: click.Context, slug: str, reason: str) -> None:
               help="At most this many records of a kind (0: rules as the budget takes, "
                    "30 of a kind listed by title)")
 @click.option("--rules", type=click.Choice(S.BRIEFING_RULES), default=None,
-              help="Which approved rules are given with their text: `pinned` (the "
-                   "default; the rest are counted and left to search) or `all` (pinned "
-                   "and newest first, while the budget lasts). SKILLMEM_BRIEFING_RULES "
-                   "sets it for a hook already installed.")
+              help="Which approved rules are given with their text: `index` (the "
+                   "default: the pinned ones; the line about the rest names the rules "
+                   "index), `pinned` (the pinned ones; the rest are counted and left to "
+                   "search) or `all` (pinned and newest first, while the budget lasts). "
+                   "This option changes this command only. SKILLMEM_BRIEFING_RULES sets "
+                   "the same for a hook already installed, and is what the `rules-index` "
+                   "hook reads: it prints the index only when the value is `index`.")
 @click.pass_context
 def inject(
     ctx: click.Context,
@@ -400,7 +403,7 @@ def inject(
     rules: str | None,
 ) -> None:
     """Session briefing for the SessionStart hook: the pinned rules with their
-    text while the budget lasts, and how many more rules a search will find."""
+    text while the budget lasts, and how many more rules there are."""
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     if fmt == "json":
@@ -454,7 +457,7 @@ def _briefing_text(brief: dict[str, Any], fmt: str) -> str:
         if sec["kind"] in S.BRIEFING_FULL_KINDS:
             # the date is all that tells an old rule from the one that replaced it
             say(("The owner's pinned rules: they hold in every task. "
-                 if brief["rules"] == "pinned" else "The owner's approved rules. ")
+                 if brief["rules"] != "all" else "The owner's approved rules. ")
                 + "The date is the day a rule last changed: "
                 "of two rules about the same thing, the later one holds.")
             # a pinned rule that is cut is named below, with the others
@@ -483,10 +486,17 @@ def _briefing_text(brief: dict[str, Any], fmt: str) -> str:
             "the user once: `skillmem pin <new>` puts it in every briefing.")
     if brief["rules_by_search"]:
         n = brief["rules_by_search"]
-        say(f"{n} more approved rule{'' if n == 1 else 's'} {'is' if n == 1 else 'are'} "
-            "in memory and NOT shown here: found by search only. Before acting on "
-            "something a rule may cover, search for it (`mem_search`, or "
-            "`skillmem search <words>`).")
+        more = f"{n} more approved rule{'' if n == 1 else 's'} {'is' if n == 1 else 'are'} "
+        if brief["rules"] == "index":
+            # the index is another hook's output (`rules-index`), or the tool's
+            say(more + "in memory and NOT given here: the rules index lists every "
+                "approved rule by title (`mem_index`). Before acting on something a "
+                "rule there may cover, read the rule (`mem_get`; without the tools, "
+                "`skillmem search <words>`).")
+        else:
+            say(more + "in memory and NOT shown here: found by search only. Before "
+                "acting on something a rule may cover, search for it (`mem_search`, or "
+                "`skillmem search <words>`).")
     if brief["omitted"]:
         # the agent cannot ask for a rule it was never told exists
         say(f"… {brief['omitted']} more approved memories did not fit "
@@ -1684,6 +1694,11 @@ def init(
                 _hook("SessionStart", ["hook", "mcp-guard"]),
                 _hook("SessionStart",
                       ["inject", "--types", "user,feedback", "--budget", "2000"]),
+                # hooks of its own: the briefing alone is near what a hook may
+                # print, and a long index goes in parts (hooks.INDEX_HOOK_PAGES)
+                _hook("SessionStart", ["hook", "rules-index"]),
+                _hook("SessionStart", ["hook", "rules-index", "--page", "2"]),
+                _hook("SessionStart", ["hook", "rules-index", "--page", "3"]),
                 _hook("SessionStart", ["hook", "session-history"]),
                 _hook("UserPromptSubmit", ["hook", "verify-gate"]),
                 _hook("UserPromptSubmit", ["hook", "auto-recall"]),
