@@ -468,14 +468,17 @@ def _briefing_text(brief: dict[str, Any], fmt: str) -> str:
             "(`mem_get`, or `skillmem cat <slug>`) before acting on what it covers.")
     if brief["pinned_cut"]:
         # A pinned rule is one that must always arrive: when it does not, the
-        # agent is told which, and the owner is told (`skillmem doctor` too).
+        # agent is told which. The owner is told by `skillmem doctor` and by
+        # `skillmem pin`, not by the agent: asked to pass it on in every
+        # session, the agent closed more than half of its answers with it,
+        # whatever the task. (The two notes below still ask: neither was in
+        # that measurement.)
         names = _names(brief["pinned_cut"])
         say(f"PINNED rules that do not fit this briefing (budget={brief['budget_tokens']} "
             f"tk) and are NOT given in full: {names}"
             + (" (`skillmem doctor` lists every one under `briefing.pinned_not_in_full`)"
                if names.endswith(" more") else "")
-            + ". Read each (`mem_get`, or `skillmem cat <slug>`) before acting. Tell the "
-            "user once this session that their pinned rules no longer fit the briefing.")
+            + ". Read each (`mem_get`, or `skillmem cat <slug>`) before acting.")
     if brief["pinned_replaced"]:
         pairs = _names([f"{old} (now {new})" for old, new in brief["pinned_replaced"]])
         say(f"PINNED rules replaced by a rule that is NOT pinned, so neither is given "
@@ -535,6 +538,22 @@ def _as_seen(text: str, keep: str = "") -> str:
     return "".join(ch if ch in keep or not (unicodedata.category(ch) in ("Cc", "Zl", "Zp")
                                             or renders_as_nothing(ch))
                    else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
+def _pinned_not_in_full(cut: list[str], slug: str) -> str:
+    """What `skillmem pin` says while pinned rules are not given in full. It
+    does not say why: a rule is cut when the budget is spent, and also when
+    its text is kept in a file or is not UTF-8, whatever its length. Nor
+    what the agent has instead: a title, a name in the note, or a count."""
+    one = len(cut) == 1
+    this = "" if slug not in cut else f" ('{slug}')" if one else f" ('{slug}' among them)"
+    return (f"note: {len(cut)} pinned rule{' is' if one else 's are'} not given in full by the "
+            f"session briefing{this}: the agent does not get {'its' if one else 'their'} text. "
+            "Counted here for `inject` as `skillmem init` installs it (a hook edited by hand, "
+            "or another database or SKILLMEM_BRIEFING_RULES in Claude Code, may differ); "
+            "`skillmem doctor` lists every such rule under `briefing.pinned_not_in_full`. "
+            "Shorten what is long, or unpin what need not hold in every task "
+            "(`skillmem pin <slug> --off`).")
 
 
 # approving a rule takes off a pin put while it was unapproved (set_trust)
@@ -2271,7 +2290,8 @@ def _briefing_report(conn: Any) -> dict:
     """Do the pinned rules fit the session briefing? As `skillmem inject` runs
     with the arguments `init --claude-code` installs and with this process's
     SKILLMEM_BRIEFING_RULES (Claude Code's may differ); a pinned rule that
-    does not fit stops arriving, and nothing else would say so to the owner."""
+    does not fit stops arriving, and only this and `skillmem pin` say so to
+    the owner: the briefing tells the agent, and does not ask it to pass on."""
     brief, _text = _hook_briefing(conn)
     cut = brief["pinned_cut"]
     report: dict = {"rules": brief["rules"], "budget_tokens": brief["budget_tokens"],
@@ -2501,7 +2521,9 @@ def pin(ctx: click.Context, slug: str, off: bool) -> None:
     For a rule that matters precisely because it is rarely needed — a deploy
     gate, a safety constraint — where being unused is not evidence of being
     useless. A pinned approved rule is also the one the session briefing gives
-    in full, every session: pin what must hold whatever the task is.
+    in full, every session, while its budget lasts: pin what must hold
+    whatever the task is. While some pinned rule is not given in full, this
+    command says so after a pin or an unpin (as `skillmem doctor` does).
     """
     conn = _conn(ctx.obj["db_path"])
     try:
@@ -2516,6 +2538,19 @@ def pin(ctx: click.Context, slug: str, off: bool) -> None:
     if result["lifecycle"] == "archived":     # pinning does not un-archive
         click.echo(f"note: '{slug}' is archived and stays out of search, recall and "
                    f"inject — run `skillmem skills-restore {slug}` to bring it back.")
+    # The briefing no longer asks the agent to say this, so the owner reads it
+    # here and in `skillmem doctor`. Said after any pin or unpin while some
+    # pinned rule is not given in full, whichever rule that is: repeating the
+    # pin of a rule already pinned changes nothing and is a way to ask.
+    try:
+        cut = _hook_briefing(conn)[0]["pinned_cut"]
+    except Exception as exc:  # noqa: BLE001 — the pin is made; the count must not fail it
+        click.echo("note: could not check whether the pinned rules are given in full by the "
+                   f"session briefing ({type(exc).__name__}); `skillmem doctor` reports it "
+                   "under `briefing`.")
+        return
+    if cut:
+        click.echo(_pinned_not_in_full(cut, slug))
 
 
 @main.command()

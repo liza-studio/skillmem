@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **The briefing no longer asks the agent to tell you that your pinned rules
+  do not fit.** The note that names the pinned rules not given in full ended
+  with "Tell the user once this session that their pinned rules no longer fit
+  the briefing". On a test base of 500 rules with 46 pinned (12 fit) the agent
+  did as asked: the remark was in 81 to 87 of 150 answers in each of three
+  series, and of the 24 runs of tasks that wanted an answer with nothing
+  added 2 to 4 passed, against 24 of 24 on a base where the pinned rules fit
+  (there the whole note is absent, not the request alone).
+  The note still names the rules and still tells the agent to read each
+  before acting; an agent may still mention it unasked.
+  - You are told by your own commands instead: `skillmem doctor` as before
+    (`briefing.pinned_not_in_full` and a `warning`), and `skillmem pin`, which
+    after a pin or an unpin now prints one line while some pinned rule is not
+    given in full. Both count the briefing as `init` installs it, on the
+    database and with the `SKILLMEM_BRIEFING_RULES` of the shell they run in.
+  - What is lost: the agent is no longer asked to bring it up. Pinned rules
+    stop fitting without a pin too — a pinned rule edited longer, more `user`
+    records approved ahead of the rules, an import — and then you learn of
+    it only by asking: `skillmem doctor`, or `skillmem pin` repeated on a
+    rule already pinned, which changes nothing and prints the line.
+  - Only this one request is gone. The briefing still asks the agent to tell
+    you once about unapproved records and about a pinned rule replaced by one
+    that is not pinned: neither was in the measurement above.
+
 - **What a hook hands over says that the owner's current message comes
   first.** One line, with the output of `auto-recall` and `tool-recall` and at
   the top of a session briefing that has records in it: "What the owner says
@@ -139,8 +163,8 @@
     approved rules are in memory and that a search finds them.
   - A pinned rule that does not fit is not dropped in silence: the briefing
     names the pinned rules it does not give in full and tells the agent to
-    read each before acting and to tell the owner once, and `skillmem doctor`
-    has a `briefing` section (`pinned_rules`, `pinned_in_full`,
+    read each before acting, and `skillmem doctor` has a `briefing` section
+    (`pinned_rules`, `pinned_in_full`,
     `pinned_not_in_full`, `rules_by_search`, a `warning` when something is
     cut), with `--rules all` as well. When the list of names is cut short the
     briefing points at `doctor`, which has every one. `doctor` computes it as
