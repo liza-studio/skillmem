@@ -7,7 +7,7 @@ license: Apache-2.0
 # skillmem
 
 skillmem stores how tasks were solved — trigger, steps, outcome, lessons — in a
-local SQLite database, and serves it through nine MCP tools.
+local SQLite database, and serves it through ten MCP tools.
 
 ## When to use it
 
@@ -29,7 +29,8 @@ local SQLite database, and serves it through nine MCP tools.
 |---|---|
 | `mem_recall` | relevant skills for a task, strength-weighted |
 | `mem_search` | full-text (and optional semantic) search over all memories |
-| `mem_get` | one memory by slug, with history |
+| `mem_get` | one memory by slug (or by `id` from the rules index), with history |
+| `mem_index` | every approved rule by title, one line a rule |
 | `mem_list` | memories by kind/project, most recent first |
 | `mem_write` | a new memory; refuses silent overwrites and near-duplicates |
 | `mem_update` | change a memory; the old version stays in history |

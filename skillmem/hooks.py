@@ -6,7 +6,7 @@ hookSpecificOutput JSON to stdout (or nothing — then Claude Code just
 continues).
 
 Events:
-    SessionStart      -> mcp-guard, session-history
+    SessionStart      -> mcp-guard, rules-index, session-history
     UserPromptSubmit  -> verify-gate, auto-recall
     PreToolUse        -> tool-recall   (Bash|Edit|Write|NotebookEdit)
     PostToolUse       -> test-witness  (Bash)
@@ -1854,6 +1854,133 @@ def mcp_guard() -> None:
         "Restore with: claude mcp add-json <name> '<json>' -s user\n"
         f"Baseline: {base}"
     ))
+
+
+# --------------------------------------------------------------------------- #
+# SessionStart: rules-index
+# --------------------------------------------------------------------------- #
+
+# What one hook may print: under Claude Code's 10,000 characters (see
+# storage.BRIEFING_HOOK_CHARS), with a margin. Measured on 2.1.318: the limit
+# is on `additionalContext`, not on the JSON around it (10,000 arrived whole
+# in 10,272 of stdout), and each hook of an event has its own (two hooks of
+# 6,000 arrived whole). A character outside the basic plane was not measured
+# and is counted as two.
+INDEX_HOOK_CHARS = 9_500
+# An index longer than that goes in parts: the hook is installed this many
+# times, each printing its part (`--page`). Asked instead to call `mem_index`
+# before the first task, the agent did not: 4 probe runs of 4. Three parts
+# are about 700 rules with titles of 35 characters; the last one says how
+# many rules it leaves to `mem_index`. If Claude Code comes to count the
+# limit by event, the parts will be cut, and the hook cannot see that.
+INDEX_HOOK_PAGES = 3
+
+
+def _hook_chars(text: str) -> int:
+    return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
+
+
+INDEX_HOW = (
+    "A line is a record's number and its title. A title says that a rule exists, not "
+    "what it asks. Before you do or answer something a rule here may cover — its "
+    "subject, a kind of file or action, or how an answer is to be written — read the "
+    "rule (`mem_get` with `id`: the number) and follow its text. A rule that has "
+    "nothing to do with the task is not read, applied or mentioned."
+)
+
+
+def _index_head(part: int, parts: int, first: int, last: int, total: int) -> str:
+    """What stands over a part: which rules it lists (positions in the index,
+    from 1) and, since a part may not arrive (a hook not installed yet, one
+    that timed out), where `mem_index` takes up after it."""
+    if parts == 1:
+        return (f"# skillmem rules index\n\nThe owner's approved rules, {total} in all; the "
+                f"briefing gives the text of the pinned ones only. {INDEX_HOW}\n\n")
+    if part == 1:
+        return (f"# skillmem rules index (part 1 of {parts})\n\nThe owner's approved rules, "
+                f"{total} in all: the first {last} are here, the next in part"
+                f"{'s 2-' + str(parts) if parts > 2 else ' 2'}, printed beside this one (if "
+                f"a part is missing, `mem_index` with offset={last} lists the rules from "
+                f"there). The briefing gives the text of the pinned ones only. {INDEX_HOW}\n\n")
+    return (f"# skillmem rules index (part {part} of {parts})\n\nRules {first}-{last} of the "
+            f"owner's {total} approved rules: number and title. A title is not the rule: "
+            "read it (`mem_get` with `id`: the number) before acting on what it covers, "
+            "as part 1 says.\n\n")
+
+
+def _index_rest(rest: int, offset: int) -> str:
+    return (f"\n\n{rest} more approved rule{'' if rest == 1 else 's'} "
+            f"{'is' if rest == 1 else 'are'} not listed in these parts: `mem_index` with "
+            f"offset={offset} lists them.")
+
+
+def _index_parts(lines: list[str], total: int) -> list[tuple[str, int]]:
+    """The index as the hooks print it: each part's text and how many rules it
+    lists. One part when everything fits one hook; else up to
+    INDEX_HOOK_PAGES, each under INDEX_HOOK_CHARS, the lines in order and
+    none twice. Room is taken as for the longest head and for the last
+    part's line about the rest, so a part never comes out over the limit.
+    (Each hook splits the list as it reads it: a rule approved, deleted or
+    retitled while the hooks of one session start may fall between parts.)"""
+    whole = _index_head(1, 1, 1, total, total) + "\n".join(lines)
+    if _hook_chars(whole) <= INDEX_HOOK_CHARS:
+        return [(whole, len(lines))]
+    widest = max(total, len(lines)) * 10        # a number no shorter than any printed
+    chunks: list[list[str]] = []
+    at = 0
+    for part in range(1, INDEX_HOOK_PAGES + 1):
+        room = INDEX_HOOK_CHARS - _hook_chars(
+            _index_head(part, INDEX_HOOK_PAGES, widest, widest, widest))
+        if part == INDEX_HOOK_PAGES:
+            room -= len(_index_rest(widest, widest))
+        chunk: list[str] = []
+        while at < len(lines) and (cost := _hook_chars(lines[at]) + 1) <= room:
+            chunk.append(lines[at])
+            room -= cost
+            at += 1
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if at >= len(lines):
+            break
+    out: list[tuple[str, int]] = []
+    first = 1
+    for part, chunk in enumerate(chunks, 1):
+        last = first + len(chunk) - 1
+        out.append((_index_head(part, len(chunks), first, last, total) + "\n".join(chunk),
+                    len(chunk)))
+        first = last + 1
+    if out and at < len(lines):
+        out[-1] = (out[-1][0] + _index_rest(len(lines) - at, at), out[-1][1])
+    return out
+
+
+@hook_group.command("rules-index")
+@click.option("--page", default="1",
+              help="Which part of a long index to print (the hook is installed once a part).")
+@click.pass_context
+def rules_index(ctx: click.Context, page: str) -> None:
+    """Every approved rule by title, one line a rule → additionalContext."""
+    _read_input()  # unused, but stdin must be drained
+    mode = S.briefing_rules()
+    if mode != "index":
+        # "pinned": the briefing as it was; "all": it gives the texts itself
+        _outcome(STATUS_SKIP, f"skip:rules-{mode}")
+        return
+    index = S.rules_index(_connect(ctx))
+    total = index["total"]
+    if not total:
+        _outcome(STATUS_SKIP, "skip:no-rules")
+        return
+    parts = _index_parts(index["lines"], total)
+    number = int(page) if page.isascii() and page.isdigit() and len(page) < 4 else 0
+    if not 1 <= number <= len(parts):
+        _outcome(STATUS_SKIP, "skip:no-such-part", rules=total, page=page[:8],
+                 pages=len(parts))
+        return
+    text, listed = parts[number - 1]
+    _outcome(STATUS_OK, "", rules=total, listed=listed, page=number, pages=len(parts))
+    _emit("SessionStart", text)
 
 
 # --------------------------------------------------------------------------- #

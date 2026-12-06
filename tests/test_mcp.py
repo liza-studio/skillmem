@@ -43,8 +43,8 @@ def _payload(result) -> dict:
 
 def test_tools_and_handlers_match(mcp):
     names = [t.name for t in mcp.TOOLS]
-    assert len(names) == 9
-    assert len(set(names)) == 9
+    assert len(names) == 10
+    assert len(set(names)) == 10
     assert set(names) == set(mcp.TOOL_HANDLERS)
 
 

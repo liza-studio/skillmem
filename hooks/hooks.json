@@ -5,6 +5,9 @@
         "hooks": [
           { "type": "command", "command": "skillmem hook mcp-guard", "timeout": 10 },
           { "type": "command", "command": "skillmem inject --types user,feedback --budget 2000", "timeout": 10 },
+          { "type": "command", "command": "skillmem hook rules-index", "timeout": 10 },
+          { "type": "command", "command": "skillmem hook rules-index --page 2", "timeout": 10 },
+          { "type": "command", "command": "skillmem hook rules-index --page 3", "timeout": 10 },
           { "type": "command", "command": "skillmem hook session-history", "timeout": 10 }
         ]
       }
