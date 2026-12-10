@@ -48,6 +48,10 @@ already on this line of code, unreleased, since 0.13.0.
   stored as written (0.13.0 cut the English one). `password: hunter`,
   `password=hunter and more`, a quoted value and a word with a digit, a sign
   or a capital inside it are cut as before.
+- **Recall cuts a long record as it did.** The mechanical note's helper had
+  taken the name of the function `auto-recall` and `tool-recall` cut titles
+  and bodies with: their lines came out a character shorter with `…` at the
+  end, and a row with no body was an error. Unreleased; found by review.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

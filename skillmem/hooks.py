@@ -2318,7 +2318,9 @@ def _filter_transcript(path: Path) -> str:
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 
 
-def _one_line(text: str, limit: int) -> str:
+def _note_line(text: str, limit: int) -> str:
+    """One line of the mechanical note; a cut is marked. Not `_one_line`:
+    that is recall's, and a second function of the name replaced it."""
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
@@ -2370,7 +2372,7 @@ def _mechanical_note(path: Path) -> str:
     out = ["_Mechanical recap: put together from the transcript, no model read it._", ""]
     if not answered:
         out += ["## UNFINISHED",
-                f"- The last request got no answer: {_one_line(S.scrub(asked[-1]), 300)}", ""]
+                f"- The last request got no answer: {_note_line(S.scrub(asked[-1]), 300)}", ""]
     done = []
     if files:
         names = list(files)[-20:]
@@ -2379,11 +2381,11 @@ def _mechanical_note(path: Path) -> str:
         ranked = sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
         done.append("- Tools used: " + ", ".join(f"{name} ×{n}" for name, n in ranked))
     if answer:
-        done.append(f"- The last answer began: {_one_line(S.scrub(answer), 300)}")
+        done.append(f"- The last answer began: {_note_line(S.scrub(answer), 300)}")
     if done:
         out += ["## DONE", *done, ""]
     out += [f"## REQUESTS (the last {min(len(asked), 5)} of {len(asked)})",
-            *(f"- {_one_line(S.scrub(t), 200)}" for t in asked[-5:])]
+            *(f"- {_note_line(S.scrub(t), 200)}" for t in asked[-5:])]
     return "\n".join(out)
 
 

@@ -176,3 +176,38 @@ def test_a_rule_about_passwords_is_stored_as_written(tmp_path, monkeypatch):
     S.upsert(conn, S.MemoryItem(slug="no-passwords-in-chat", kind="feedback",
                                 title="пароли", body=body))
     assert S.get(conn, "no-passwords-in-chat").body == body
+
+
+# --------------------------------------------------------------------------- #
+# the mechanical note's helper took the name of the one recall cuts lines with
+# --------------------------------------------------------------------------- #
+
+def test_recall_cuts_a_long_body_as_it_did_before_0_13_1(tmp_path, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from skillmem import hooks as H
+    from skillmem.cli import main as cli_main
+
+    monkeypatch.setenv("SKILLMEM_HOME", str(tmp_path))
+    monkeypatch.setenv("SKILLMEM_STATE_DIR", str(tmp_path / "state" / "skillmem"))
+    monkeypatch.setenv("SKILLMEM_HOOK_LOG", str(tmp_path / "hooks.log"))
+    monkeypatch.delenv("SKILLMEM_DB", raising=False)
+    db = tmp_path / "memory.db"
+    conn = S.connect(db)
+    S.init_schema(conn)
+    body = "деплой только через гейт " + " ".join(f"шаг{i:03d}" for i in range(120))
+    S.upsert(conn, S.MemoryItem(slug="feedback-deploy-rules", kind="feedback",
+                                title="Деплой только через deploy_gated.sh", body=body))
+    conn.close()
+    result = CliRunner().invoke(
+        cli_main, ["--db", str(db), "hook", "auto-recall"], catch_exceptions=False,
+        input=json.dumps({"prompt": "как правильно задеплоить хотфикс через гейт на прод",
+                          "session_id": "sess-review-0131"}, ensure_ascii=False))
+    assert result.exit_code == 0, result.output
+    ctx = json.loads(result.output)["hookSpecificOutput"]["additionalContext"]
+    assert body[:400] in ctx and body[:401] not in ctx      # 400 characters, as through 0.13.0
+    assert "…" not in ctx
+    assert H._one_line(None, 10) == ""                      # a row with no body is an empty line
+    assert H._one_line("a  b\n c", 4) == "a b "
