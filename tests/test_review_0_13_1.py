@@ -211,3 +211,37 @@ def test_recall_cuts_a_long_body_as_it_did_before_0_13_1(tmp_path, monkeypatch):
     assert "…" not in ctx
     assert H._one_line(None, 10) == ""                      # a row with no body is an empty line
     assert H._one_line("a  b\n c", 4) == "a b "
+
+
+# --------------------------------------------------------------------------- #
+# a reference to where the secret is kept is not the secret
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text", [
+    "client_secret: ${CLIENT_SECRET}",
+    'api_token = os.environ["API_TOKEN"]',
+    'password = os.getenv("DB_PASSWORD")',
+    "apiKey: process.env.API_KEY",
+    "password: !secret db_password",
+    "GITHUB_TOKEN=$GITHUB_TOKEN gh pr list",
+    "export DB_PASSWORD=$(cat /run/secrets/db)",
+    "token: {{vault_token}}",
+    'url = f"https://x/?token=${TOKEN}"',
+])
+def test_a_reference_is_kept(text: str):
+    assert S.scrub(text) == text
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("password=$ecret123", "$ecret123"),                 # not how a variable is named
+    ("password: $2b$12$abcdefghijklmnopqrstuv", "abcdefghijklmnop"),
+    ("TOKEN=${TOKEN:-abc123def456}", "abc123def456"),    # the default is a value
+    ("password: os.environment7", "os.environment7"),
+    ("token=!secretvalue1", "!secretvalue1"),
+])
+def test_a_value_that_only_begins_like_a_reference_is_cut(text: str, gone: str):
+    _cut(text, gone)
+
+
+def test_a_reference_with_a_tail_is_a_value():
+    _cut("password=${PREFIX}hunter2hunter", "hunter2hunter")

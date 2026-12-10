@@ -48,6 +48,10 @@ already on this line of code, unreleased, since 0.13.0.
   stored as written (0.13.0 cut the English one). `password: hunter`,
   `password=hunter and more`, a quoted value and a word with a digit, a sign
   or a capital inside it are cut as before.
+  A reference to where the secret is kept is not the secret:
+  `client_secret: ${CLIENT_SECRET}`, `TOKEN=$GITHUB_TOKEN`,
+  `os.environ["API_TOKEN"]`, `process.env.API_KEY`, `{{vault_token}}` and
+  `!secret name` are left alone.
 - **Recall cuts a long record as it did.** The mechanical note's helper had
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
