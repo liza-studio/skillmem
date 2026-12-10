@@ -34,6 +34,9 @@ already on this line of code, unreleased, since 0.13.0.
   card numbers, tax and registration numbers, bank accounts, amounts,
   Telegram ids and IP addresses are stored as written: a rule such as "send
   mail from info@…" is the owner's own text.
+- **The filter after a review of the whole release.** A name in quotes is a
+  name: `{"password": "…"}`, `'DB_PASSWORD': '…'`, `'api_key' => '…'` and
+  `password := …` are cut.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

@@ -80,7 +80,8 @@ _SECRET_ASSIGN_WIDE = _re.compile(
     r"""(?i)(?<![A-Za-z0-9_\-])"""
     r"""((?:[A-Za-z0-9]+[_\-])*(?:password|passwd|pwd|secret|token|api[_\-]?key|пароль)"""
     r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
-    r"""(\s*[:=]\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
+    # "password": "…" in JSON, 'password': '…' in a dict, 'password' => '…'
+    r"""(["']?\s*(?::=|=>|[:=])\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
 )
 # --password X, --token X; not another option or a variable's name after it
 _SECRET_FLAG = _re.compile(
