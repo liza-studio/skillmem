@@ -365,17 +365,8 @@ _BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
      ["Never deploy on Friday"], ["QUJDQUJD", "END PRIVATE"]),
     (f"Never deploy on Friday\n{_BODY}\nq8Zk1yT2\n-----END RSA PRIVATE KEY-----\nNever commit it",
      ["Never deploy on Friday\n", "\nNever commit it"], [_BODY, "q8Zk1yT2"]),
-    ("The key starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/ on the server.",
-     ["The key starts with ", " and lives in keys/ on the server."], ["BEGIN OPENSSH"]),
     (f"key:\n-----BEGIN PRIVATE KEY-----\n{_BODY}\nq8Zk1yT2\n\nThen restart nginx on 10.0.0.5",
      ["key:\n", "Then restart nginx on 10.0.0.5"], [_BODY, "q8Zk1yT2"]),
-    ("Look for the line -----END PRIVATE KEY----- at the bottom of id_rsa",
-     ["Look for the line ", " at the bottom of id_rsa"], ["END PRIVATE"]),
-    ("Порт 5432\n-----END PRIVATE KEY-----", ["Порт 5432"], ["END PRIVATE"]),
-    ("Счёт 40702810900000012345, релиз 2026-12-10\n-----END PRIVATE KEY-----",
-     ["Счёт 40702810900000012345, релиз 2026-12-10"], ["END PRIVATE"]),
-    ("Правило: ключ не выкладывать\n-----BEGIN PRIVATE KEY-----\nничего сюда не вставлять",
-     ["Правило: ключ не выкладывать\n", "\nничего сюда не вставлять"], ["BEGIN PRIVATE"]),
     # the block as JSON holds it: `\n` written out
     (f'"key": "{_BODY}\\nq8Zk1yT2\\n-----END PRIVATE KEY-----\\n", "user": "deploy"',
      ['"key": "', '", "user": "deploy"'], [_BODY, "q8Zk1yT2"]),
@@ -446,7 +437,9 @@ def test_blocks_never_closed_are_read_once(filler: str):
     t0 = time.perf_counter()
     out = S.scrub(filler)
     assert time.perf_counter() - t0 < 2.0
-    assert "PRIVATE KEY-----" not in out
+    # a marker with no line of a key beside it is left (round 4)
+    assert ("PRIVATE KEY-----" in out) == ("QUJD" not in filler and "<private>" not in filler)
+    assert "QUJD" not in out
 
 
 @pytest.mark.parametrize("text", [
@@ -496,3 +489,81 @@ def test_a_value_that_only_begins_with_a_word_is_cut(text: str, gone: str):
 ])
 def test_a_whole_word_after_authorization_is_kept(text: str):
     assert S.scrub(text) == text
+
+
+# --------------------------------------------------------------------------- #
+# round 4. Half a PEM block is read by the line, not by the piece
+# --------------------------------------------------------------------------- #
+
+_B, _E = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+_GROUPS = "MIIE vQIB ADAN Bgkq hkiG 9w0B AQEF AASC"
+
+
+@pytest.mark.parametrize("text, kept, gone", [
+    # a piece that reads as a word is still the key's between the key's lines
+    (f"{_B}\nQUJD\nabcd\nq8Zk1yT2", [], ["QUJD", "abcd", "q8Zk1yT2"]),
+    (f"{_B}\n{_BODY}\nabcd\n{_BODY}\nrest of the note.", ["rest of the note."], [_BODY, "abcd"]),
+    (f"note\n{_BODY}\nabcd\n{_BODY}\nBgkq\n{_E}", [], [_BODY, "abcd", "Bgkq"]),
+    (f"Never deploy on Friday\n{_BODY}\nBgkq\n{_E}", ["Never deploy on Friday\n"], [_BODY, "Bgkq"]),
+    # a key written in groups
+    (f"{_B}\n{_GROUPS}\n{_GROUPS}\nBgkq hkiG\nThen restart nginx.",
+     ["Then restart nginx."], ["MIIE", "Bgkq", "hkiG", "AASC"]),
+    (f"Never deploy on Friday\n{_GROUPS}\n{_GROUPS}\n{_E}", ["Never deploy on Friday\n"],
+     ["MIIE", "Bgkq", "AASC"]),
+    (f"{_B}\r\n{_BODY}\r\nabcd\r\nq8Zk1yT2\r\n", [], [_BODY, "abcd", "q8Zk1yT2"]),
+    (f'{{"key": "{_B}\\n{_BODY}\\nabcd\\nq8Zk1yT2"}}', ['{"key": "', '"}'],
+     [_BODY, "abcd", "q8Zk1yT2"]),
+    (f'{{"key": "{_BODY}\\nabcd\\nq8Zk1yT2\\n{_E}"}}', ['{"key": "', '"}'],
+     [_BODY, "abcd", "q8Zk1yT2"]),
+    (f"{_B}\n{_GROUPS}\nabcd efgh ijkl mnop\nq8Zk 1yT2\n", [], ["MIIE", "efgh", "mnop", "q8Zk", "1yT2"]),
+    # a key that touches a longer word is still a key
+    (f"x_{_BODY}\n{_E}", ["x_"], [_BODY]),
+    (f"{_B}\n{_BODY}_x", ["_x"], [_BODY]),
+    # the lines of the key folded into one, and the note going on after them
+    (f"{_B} {_BODY} {_BODY} q8Zk1yT2", [], [_BODY, "q8Zk1yT2"]),
+    (f"{_B} {_BODY} then rotate it", [" then rotate it"], [_BODY]),
+    # what stands beside the key is not the key
+    (f"NEVER DEPLOY\nQUJD1234\n{_E}", ["NEVER DEPLOY\n"], ["QUJD1234"]),
+    (f"commit 45bf766\n{_BODY}\n{_E}", ["commit 45bf766\n"], [_BODY]),
+    (f"build_id9\n{_BODY}\n{_E}", ["build_id9\n"], [_BODY]),
+    (f"Звонить +79161234567\n{_BODY}\n{_E}", ["Звонить +79161234567\n"], [_BODY]),
+    (f"Порт 5432\n{_BODY}\n{_E}", ["Порт 5432\n"], [_BODY]),
+])
+def test_half_a_pem_block_is_read_by_the_line(text, kept, gone):
+    out = S.scrub(text)
+    for part in kept:
+        assert part in out, out
+    for part in gone:
+        assert part not in out, out
+    assert "[private-key redacted]" in out and "PRIVATE KEY-----" not in out
+    assert S.scrub(out) == out, "not idempotent"
+
+
+@pytest.mark.parametrize("text", [
+    "The key starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/ on the server.",
+    "Look for the line -----END PRIVATE KEY----- at the bottom of id_rsa",
+    "Порт 5432\n-----END PRIVATE KEY-----",
+    "Счёт 40702810900000012345, релиз 2026-12-10\n-----END PRIVATE KEY-----",
+    "Правило: ключ не выкладывать\n-----BEGIN PRIVATE KEY-----\nничего сюда не вставлять",
+    "NEVER DEPLOY\n-----END PRIVATE KEY-----",
+    "commit 45bf766\n-----END PRIVATE KEY-----",
+    "build_id9\n-----END PRIVATE KEY-----",
+    "Звонить +79161234567\n-----END PRIVATE KEY-----",
+    "A key file ends with -----END PRIVATE KEY-----\nand begins with -----BEGIN PRIVATE KEY-----\n",
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----\nline one\nline two\nthe third",
+    "word word word word\n-----END PRIVATE KEY-----",
+    "use node v18a\n-----END PRIVATE KEY-----",
+])
+def test_a_pem_marker_with_no_key_beside_it_is_left(text: str):
+    assert S.scrub(text) == text
+
+
+def test_half_a_pem_block_of_300_kb_is_read_once():
+    import time
+    for text in [("word " * 12 + "\n") * 5_000 + _E, (_E + " abcd " * 4) * 6_000,
+                 (_B + "\nabcd\n") * 9_000, _B + "\n" + ("abcd\n" * 60_000),
+                 (_GROUPS + "\n") * 7_500 + _E, _B + "\\n" + (_BODY + "\\n") * 5_500]:
+        started = time.monotonic()
+        S.scrub(text)
+        assert time.monotonic() - started < 2.0, text[:60]

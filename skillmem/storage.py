@@ -62,15 +62,19 @@ _SECRET_ASSIGN = _re.compile(
 # bounded after it: the filter reads hook input, where a regex that goes
 # quadratic on a 300 KB paste is a hook that hangs.
 # A block the transcript window cut in half: BEGIN with no END, END with no
-# BEGIN. What goes with the marker is the key's own lines, the runs of base64
-# next to it, and not the prose around them: `Never deploy on Friday` above an
-# END and `and lives in keys/` after a BEGIN stay.
+# BEGIN. What goes with the marker is the key's own lines beside it and not
+# the prose around them: `Never deploy on Friday` above an END and `and lives
+# in keys/` after a BEGIN stay. A marker with no line of a key beside it is a
+# sentence about keys and stays too.
 _PEM_HALF = _re.compile(r"-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----")
-_PEM_RUN = _re.compile(r"[A-Za-z0-9+/=]+")
 _PEM_RUN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # between the lines: a newline, or `\n` as JSON writes it; an encrypted
 # key's two headers
 _PEM_GAP = _re.compile(r"(?:\s|\\[nrt])*(?:(?:Proc-Type|DEK-Info):[^\n\\]{0,200}(?:\s|\\[nrt])*)*")
+# what a key's lines are written with, and the same read piece by piece:
+# a run of base64, the end of a line, the space inside a line
+_PEM_BODY = _re.compile(r"(?:[A-Za-z0-9+/= \t\r\n]|\\[nrt])*")
+_PEM_TOKEN = _re.compile(r"([A-Za-z0-9+/=]+)|(\r\n?|\n|\\[nr])|(?:[ \t]|\\t)+")
 _TOKEN_PREFIX = _re.compile(
     r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsur]_[A-Za-z0-9]{30,}"
     r"|xox[abeprs]-[A-Za-z0-9\-]{10,}|hf_[A-Za-z0-9]{20,})")
@@ -991,44 +995,97 @@ def _auth_value(m: _re.Match[str]) -> str:
     return m[1] + "[secret redacted]"
 
 
-def _key_line(run: str) -> bool:
-    """A run of base64 beside a PEM marker is the key's, unless it reads as a
-    word or a number: a key's line has a digit, a sign or a capital inside."""
-    return not (run.isdigit() or run.isalpha() and (run.islower() or run.istitle()))
+def _key_run(run: str) -> bool:
+    """A run of base64 that does not read as a word or a number: a key's has
+    a digit, a sign or a capital inside."""
+    return not (run.lstrip("+").isdigit()
+                or run.isalpha() and (run.islower() or run.istitle()))
+
+
+def _pem_lines(text: str, start: int, end: int) -> list[list[tuple[int, int]]]:
+    """``text[start:end]``, which is base64, spaces and line ends, as lines
+    of runs."""
+    lines: list[list[tuple[int, int]]] = [[]]
+    for token in _PEM_TOKEN.finditer(text, start, end):
+        if token[1]:
+            lines[-1].append(token.span())
+        elif token[2]:
+            lines.append([])
+    return lines
+
+
+def _pem_line(text: str, runs: list[tuple[int, int]], mixed: bool, forward: bool) -> tuple[int, bool]:
+    """How many of a line's runs, counted from the marker's side, are the
+    key's, and whether the key may go on past this line.
+
+    A line of one run is the key's unless the run reads as a word — and then
+    it may still stand between two lines of the key. A line of several runs is
+    a key written in groups when the groups are of one width and one of them
+    is not a word; groups that are all words are left unless the key goes on
+    past them. Any other line is prose, with other text on it (``mixed``) or
+    without: of it only long runs on the marker's side go, the key folded
+    into the line of a note."""
+    words = [text[a:b] for a, b in runs]
+    if not mixed:
+        if len(words) <= 1:
+            return (1 if words and _key_run(words[0]) else 0), True
+        width = len(words[0])
+        if width >= 4 and all(len(w) == width for w in words[:-1]) and len(words[-1]) <= width:
+            # groups that all read as words may stand between two such lines
+            return (len(words) if any(_key_run(w) for w in words) else 0), True
+    taken = 0
+    for word in (words if forward else reversed(words)):
+        if len(word) < 12 or not _key_run(word):
+            break
+        taken += 1
+    return taken, False
 
 
 def _scrub_half_pem(text: str) -> str:
     """A BEGIN with no END takes the key's lines after it, an END with no
-    BEGIN those before it. Each character is read once."""
-    out, at = [], 0
+    BEGIN those before it. Each character is read once: what is read for a
+    marker ends at the marker before it."""
+    out, at, floor = [], 0, 0
     for m in _PEM_HALF.finditer(text):
         start, end = m.span()
-        if start < at:
-            continue
-        if m[0].startswith("-----BEGIN"):
-            while True:
-                run = _PEM_RUN.match(text, _PEM_GAP.match(text, end).end())  # type: ignore[union-attr]
-                if run is None or not _key_line(run[0]):
-                    break
-                end = run.end()
+        forward = m[0].startswith("-----BEGIN")
+        if forward:
+            first = _PEM_GAP.match(text, end).end()  # type: ignore[union-attr]
+            last = _PEM_BODY.match(text, first).end()  # type: ignore[union-attr]
+            edge = last < len(text)
         else:
-            while True:
-                stop = start
-                while stop > at:
-                    if text[stop - 1].isspace():
-                        stop -= 1
-                    elif stop - 2 >= at and text[stop - 2] == "\\" and text[stop - 1] in "nrt":
-                        stop -= 2
-                    else:
-                        break
-                first = stop
-                while first > at and text[first - 1] in _PEM_RUN_CHARS:
-                    first -= 1
-                if at < first < stop and text[first - 1] == "\\" and text[first] in "nrt":
-                    first += 1          # the letter is the escape's, not the run's
-                if first == stop or not _key_line(text[first:stop]):
+            first = last = start
+            while first > floor:
+                char = text[first - 1]
+                if not (char in _PEM_RUN_CHARS or char in " \t\r\n"
+                        or char == "\\" and first < last and text[first] in "nrt"):
                     break
-                start = first
+                first -= 1
+            edge = first > floor
+        floor = end
+        lines = _pem_lines(text, first, last)
+        reach = None
+        for index in (range(len(lines)) if forward else reversed(range(len(lines)))):
+            runs, mixed = lines[index], False
+            if edge and index == (len(lines) - 1 if forward else 0):
+                # the line goes on, past what a key is written with. A quote
+                # or a full stop there ends the line as a line end does; a
+                # space and more text, or a longer word the run is a piece of
+                # (`build_id9`), make it a line of prose
+                beyond = text[last] if forward else text[first - 1]
+                touching = bool(runs) and (runs[-1][1] == last if forward else runs[0][0] == first)
+                mixed = not touching or beyond.isalnum() or beyond in "_-"
+            taken, further = _pem_line(text, runs, mixed, forward)
+            if taken:
+                reach = runs[taken - 1][1] if forward else runs[len(runs) - taken][0]
+            if not further:
+                break
+        if reach is None:
+            continue
+        if forward:
+            end = reach
+        else:
+            start = reach
         out += [text[at:start], "[private-key redacted]"]
         at = end
     return "".join(out) + text[at:] if out else text
