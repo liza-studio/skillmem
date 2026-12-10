@@ -57,6 +57,11 @@ already on this line of code, unreleased, since 0.13.0.
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
   end, and a row with no body was an error. Unreleased; found by review.
+- **SIGTERM while the recap's child is being started.** The hook's handler
+  was put in place after the child was started: a signal between the two
+  ended the hook and left the child running in a session of its own. The
+  handler is set first, and a signal that comes during the start kills the
+  child's group as soon as the child is known.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

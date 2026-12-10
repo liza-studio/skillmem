@@ -222,24 +222,37 @@ def _run_child(argv: list[str], *, input: bytes, timeout: float,
     """``subprocess.run`` for the recap's child, in a process group of its
     own. On the timeout, on SIGTERM and on anything else that ends the wait
     the whole group is killed before the error goes on."""
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env,
-                            start_new_session=os.name != "nt")
-    _children.add(proc)
+    # The handler is in place before the child exists. A signal that comes
+    # while the child is being started only leaves a mark: raising there
+    # would lose the one reference the group can be killed by.
+    proc: Any = None
+    stopped = False
+
+    def stop(*_: Any) -> None:
+        nonlocal stopped
+        stopped = True
+        if proc is not None:
+            raise _Terminated(143)
+
     handled = (hasattr(signal, "SIGTERM")
                and threading.current_thread() is threading.main_thread())
     if handled:
-        def stop(*_: Any) -> None:
-            raise _Terminated(143)
         previous = signal.signal(signal.SIGTERM, stop)
     try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                start_new_session=os.name != "nt")
+        _children.add(proc)
+        if stopped:
+            raise _Terminated(143)
         out, err = proc.communicate(input, timeout=timeout)
     except BaseException:
-        _kill_group(proc)
-        try:
-            proc.communicate(timeout=5)     # reaped, its pipes closed
-        except Exception:
-            pass
+        if proc is not None:
+            _kill_group(proc)
+            try:
+                proc.communicate(timeout=5)     # reaped, its pipes closed
+            except Exception:
+                pass
         raise
     finally:
         _children.discard(proc)

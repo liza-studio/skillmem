@@ -266,3 +266,65 @@ def test_the_token_scheme_of_an_authorization_header_is_cut(text: str, out: str)
 def test_authorization_token_in_a_sentence_is_kept():
     text = "Authorization: token required for every call"
     assert S.scrub(text) == text
+
+
+# --------------------------------------------------------------------------- #
+# SIGTERM while the recap's child is being started
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="process groups; a shell script")
+def test_sigterm_while_the_child_is_being_started_takes_it_down(tmp_path, monkeypatch):
+    """The signal comes after the child exists and before `_run_child` knows
+    it: the hook must not die with the child left behind in a session of its
+    own, and must not go on to wait for an answer."""
+    import os
+    import signal
+    import subprocess
+
+    from skillmem import hooks as H
+
+    script = tmp_path / "claude"
+    script.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+    script.chmod(0o755)
+    started: list[subprocess.Popen] = []
+    seen: list[object] = []
+    real = subprocess.Popen
+
+    def popen(*a, **kw):
+        seen.append(signal.getsignal(signal.SIGTERM))
+        proc = real(*a, **kw)
+        started.append(proc)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return proc
+
+    # without the fix the signal finds this handler and the test fails, not the run
+    mine = lambda *_: None      # noqa: E731
+    before = signal.signal(signal.SIGTERM, mine)
+    monkeypatch.setattr(H.subprocess, "Popen", popen)
+    try:
+        with pytest.raises(H._Terminated):
+            H._run_child([str(script)], input=b"", timeout=3.0, env=dict(os.environ))
+        assert seen and seen[0] is not mine, "the handler was not in place when the child started"
+        (proc,) = started
+        assert proc.returncode == -signal.SIGKILL
+        assert not H._children
+        assert signal.getsignal(signal.SIGTERM) is mine, "the handler was not put back"
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        for proc in started:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_a_child_that_cannot_be_started_leaves_the_handler_as_it_was(tmp_path):
+    import os
+    import signal
+
+    from skillmem import hooks as H
+
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(OSError):
+        H._run_child([str(tmp_path / "no-such-claude")], input=b"", timeout=3.0,
+                     env=dict(os.environ))
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert not H._children
