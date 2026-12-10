@@ -41,15 +41,13 @@ import re as _re  # noqa: E402 — needed early for module-level patterns
 
 _CYRILLIC = _re.compile(r"[А-Яа-яЁё]")
 _WORD_RE = _re.compile(r"[\wа-яё]+", _re.IGNORECASE | _re.UNICODE)
-_PRIVATE_BLOCK = _re.compile(r"<private>.*?</private>", _re.DOTALL)
+_PRIVATE_OPEN, _PRIVATE_CLOSE = _re.compile("<private>"), _re.compile("</private>")
 _API_KEY = _re.compile(
     r"\b(sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,})\b"
 )
 # Extended secret patterns. High-precision — low false-positive risk.
-_PEM_KEY = _re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-    _re.DOTALL,
-)
+_PEM_OPEN = _re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_CLOSE = _re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _AWS_KEY = _re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _TG_BOT_TOKEN = _re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_\-]{32,}\b")
 _JWT = _re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")
@@ -1078,9 +1076,25 @@ def _scrub_0_13(text: str) -> str:
     return _SECRET_ASSIGN.sub(r"\1\2\3[secret redacted]\5", text)
 
 
+def _cut_blocks(text: str, opener: _re.Pattern[str], closer: _re.Pattern[str],
+                mark: str) -> str:
+    """``opener.*?closer`` replaced by ``mark``, to the character what the one
+    pattern did, read once: an opener with no closer after it ends the search,
+    where the pattern looked to the end of the text from every opener."""
+    out, at = [], 0
+    while True:
+        begin = opener.search(text, at)
+        end = closer.search(text, begin.end()) if begin else None
+        if begin is None or end is None:
+            break
+        out += [text[at:begin.start()], mark]
+        at = end.end()
+    return "".join(out) + text[at:] if out else text
+
+
 def _scrub_blocks_0_13(text: str) -> str:
-    text = _PRIVATE_BLOCK.sub("[private redacted]", text)
-    text = _PEM_KEY.sub("[private-key redacted]", text)
+    text = _cut_blocks(text, _PRIVATE_OPEN, _PRIVATE_CLOSE, "[private redacted]")
+    text = _cut_blocks(text, _PEM_OPEN, _PEM_CLOSE, "[private-key redacted]")
     text = _API_KEY.sub("[api-key redacted]", text)
     text = _AWS_KEY.sub("[aws-key redacted]", text)
     text = _TG_BOT_TOKEN.sub("[tg-token redacted]", text)

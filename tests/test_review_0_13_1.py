@@ -429,3 +429,37 @@ def test_a_word_after_authorization_is_kept(text: str):
 ])
 def test_a_credential_after_authorization_is_cut(text: str, gone: str):
     _cut(text, gone)
+
+
+@pytest.mark.parametrize("filler", [
+    "-----BEGIN PRIVATE KEY-----\n" * 11_000,
+    "<private>" * 33_000,
+    "-----END PRIVATE KEY-----\n" * 11_000,
+    ("QUJD" * 16 + "\n") * 4_600 + "-----END PRIVATE KEY-----",
+    "word " * 60_000 + "-----END PRIVATE KEY-----",
+])
+def test_blocks_never_closed_are_read_once(filler: str):
+    """300 KB of openers with no closer took 12 s and 30 s: each opener
+    looked for its closer to the end of the text."""
+    import time
+    S.scrub(filler[:1000])
+    t0 = time.perf_counter()
+    out = S.scrub(filler)
+    assert time.perf_counter() - t0 < 2.0
+    assert "PRIVATE KEY-----" not in out
+
+
+@pytest.mark.parametrize("text", [
+    "a <private>one</private> b <private>two\nlines</private> c <private>open",
+    "x -----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY----- y "
+    "-----BEGIN EC PRIVATE KEY-----\nREVG\n-----END EC PRIVATE KEY----- z",
+    "</private> then <private>a</private></private>",
+    "-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----",
+])
+def test_the_filter_of_0_13_reads_blocks_as_it_did(text: str):
+    """Records stored through 0.13.0 are compared with it: not a character differs."""
+    import re
+    was = re.sub(r"<private>.*?</private>", "[private redacted]", text, flags=re.S)
+    was = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+                 "[private-key redacted]", was, flags=re.S)
+    assert S._scrub_0_13(text) == was
