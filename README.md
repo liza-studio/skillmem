@@ -344,13 +344,34 @@ values, the password in `scheme://user:password@host`, and the value after a nam
 **a password made of plain words after `password:` is not caught**: `password: correct horse
 battery staple` is stored as written (0.13.0 cut its first word), because a sentence after the
 name — `password: always from the vault`, `Пароль: никогда — только файлом` — is the owner's own
-rule and is not cut. Also not caught: a value shorter than six characters (`DB_PASSWORD=p4ss`),
-a `Bearer` or `Basic` credential or an `Authorization:` value that is one plain word (letters
-only, all lower case, all capitals or with a capital first), `Authorization: Basic user:password`
-with no digit in it, all but the first word of a quoted value with spaces in it, and a value
-written as a YAML block. Of a private key block cut in half, a last or first line of a few
-characters that reads as a word or a number is left, and so is a line of several pieces of
-unequal width shorter than twelve characters each.
+rule and is not cut. For the same reason a reference to where the secret is kept
+(`${TOKEN}`, `os.environ[…]`) and the word `Bearer` in `token: Bearer <key>` are left, where
+0.13.0 cut them. Everything else that 0.13.0 cut is cut.
+
+Also not caught, as in 0.13.0:
+
+- a value shorter than six characters (`DB_PASSWORD=p4ss`, `--password abc`), and after
+  `Authorization:` one shorter than eight;
+- after `Authorization:`, `Bearer` or `Basic`: a credential that is one plain word (letters
+  only, all lower case, all capitals or with a capital first), with or without `!`, `:` or
+  markup after it; `Basic user:password` and `Basic YWJjZGVm` with no digit in them or shorter
+  than sixteen characters; a value in square brackets; a key in quotes or on the next line
+  after `Bearer` (`token: Bearer "…"` too);
+- all but the first word of a quoted value with spaces in it, and a value written as a YAML
+  block;
+- `-----BEGIN PGP PRIVATE KEY BLOCK-----` with no end, and a key whose every line has a
+  prefix (`> `, `# `, a line number).
+
+Of a private key block cut in half, only the key's own lines next to the marker go. Left: a
+first line, or more than one last line, that reads as a word or a number, and the marker with
+it; pieces shorter than twelve characters on a line that has other text; a line of short
+pieces of unequal width (`q8Zk1yT2 AQEF hkiG`); a key in JSON escaped twice (`\\n`). And the
+other way: a word in capitals, a hash or a path alone on the line next to the marker
+(`TODO`, `/etc/ssl/private/key`) is taken for the key's line and cut, and so are words
+between two lines of a key. A sentence with both markers and no key between them
+(`-----BEGIN … -----END …`) is cut, as in 0.13.0. Filtering a text twice gives the same text
+except beside such a half block with a cut already made on its header line.
+
 Personal data (e-mail addresses, phone numbers, card numbers, amounts) is not cut either.
 Do not paste a secret into a record; wrap what must not be stored in `<private>…</private>`.
 

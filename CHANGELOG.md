@@ -82,6 +82,27 @@ since 0.13.0.
   Blocks that are never closed are read once: 300 KB of
   `-----BEGIN PRIVATE KEY-----` or `<private>` with no closer took 12 and
   30 seconds, in 0.13.0 too.
+  The measure the filter is held to, as standing tests: what 0.13.0 cut is
+  cut (but the sentence after `password:`, a reference, and the word
+  `Bearer` in `token: Bearer <key>`); the owner's rules are stored as
+  written. The names 0.13.0 knew are read first, as it read them: a wider
+  rule had taken a name for a piece of another value
+  (`Authorization: password="…"`, `x_secret: a»_«TOKEN="…"`, a name of more
+  than 200 characters) and left what stood after it.
+  A rule about the header is stored as written inside markup:
+  `**Authorization: required**`, `` `Authorization: required` ``,
+  `(Authorization: required)`, `«Authorization: обязателен»`,
+  `Authorization: Optional[access_token]`,
+  `Authorization: Basic base64(login:password)`. The word is read by the
+  character: `Authorization: x(` and 8000 dots took 0.2 s, and four times
+  that for each doubling.
+  Beside half a private key block, lines that read as words go only
+  between two lines of the key: `Never` and `share` before its first line
+  stay, the marker with them (one such line before an `END` still goes: a
+  key's last line is short). Groups that are all words or capitals —
+  `Only COPY`, `Call MIKE ASAP` — are not a key. A second marker inside
+  what was cut brings nothing back. Of the key's lines folded into one,
+  a short piece before a long one goes with it.
 - **Recall cuts a long record as it did.** The mechanical note's helper had
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
