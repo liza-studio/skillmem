@@ -105,6 +105,22 @@ since 0.13.0.
   `Only COPY`, `Call MIKE ASAP` — are not a key. A second marker inside
   what was cut brings nothing back. Of the key's lines folded into one,
   a short piece before a long one goes with it.
+  After the last round of review. Headers one inside another are read
+  once: `Authorization:(` 5000 times took 10 s, and four times that for
+  each doubling — a value that was kept was searched again from its start;
+  now only a value of 256 characters or fewer is kept. A sentence after
+  `password:` goes on with a whole word of letters: `password: abcdef
+  **x1**` and `password: hunterhunter [prod]` are a value with a note
+  beside it and are cut, as 0.13.0 cut them. Markup that opened before the
+  name may close after the first word: `**Пароль: никогда** — только
+  файлом` and `_password: never_ in chat` are stored as written. A key
+  after a name goes with its marker: in `secret: -----BEGIN RSA PRIVATE
+  KEY-----` and the key's lines, the marker had been cut as the value and
+  the lines left. In `password: token: <key>` the second name is a name
+  and the key is cut. A value cut after `Authorization:` always leaves
+  its mark. Filtering `name:=[secret redacted]` again keeps the `=`.
+  The standing test of "what 0.13.0 cut is cut" no longer asks the code
+  under test what may be left, and counts what it checked.
 - **Recall cuts a long record as it did.** The mechanical note's helper had
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
