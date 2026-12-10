@@ -351,3 +351,46 @@ def test_a_child_that_cannot_be_started_leaves_the_handler_as_it_was(tmp_path):
                      env=dict(os.environ))
     assert signal.getsignal(signal.SIGTERM) is before
     assert not H._children
+
+
+# --------------------------------------------------------------------------- #
+# round 3. Half a PEM block takes the key's lines, not the prose next to them
+# --------------------------------------------------------------------------- #
+
+_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+
+
+@pytest.mark.parametrize("text, kept, gone", [
+    ("Never deploy on Friday\nQUJDQUJD\n-----END PRIVATE KEY-----",
+     ["Never deploy on Friday"], ["QUJDQUJD", "END PRIVATE"]),
+    (f"Never deploy on Friday\n{_BODY}\nq8Zk1yT2\n-----END RSA PRIVATE KEY-----\nNever commit it",
+     ["Never deploy on Friday\n", "\nNever commit it"], [_BODY, "q8Zk1yT2"]),
+    ("The key starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/ on the server.",
+     ["The key starts with ", " and lives in keys/ on the server."], ["BEGIN OPENSSH"]),
+    (f"key:\n-----BEGIN PRIVATE KEY-----\n{_BODY}\nq8Zk1yT2\n\nThen restart nginx on 10.0.0.5",
+     ["key:\n", "Then restart nginx on 10.0.0.5"], [_BODY, "q8Zk1yT2"]),
+    ("Look for the line -----END PRIVATE KEY----- at the bottom of id_rsa",
+     ["Look for the line ", " at the bottom of id_rsa"], ["END PRIVATE"]),
+    ("Порт 5432\n-----END PRIVATE KEY-----", ["Порт 5432"], ["END PRIVATE"]),
+    ("Счёт 40702810900000012345, релиз 2026-12-10\n-----END PRIVATE KEY-----",
+     ["Счёт 40702810900000012345, релиз 2026-12-10"], ["END PRIVATE"]),
+    ("Правило: ключ не выкладывать\n-----BEGIN PRIVATE KEY-----\nничего сюда не вставлять",
+     ["Правило: ключ не выкладывать\n", "\nничего сюда не вставлять"], ["BEGIN PRIVATE"]),
+    # the block as JSON holds it: `\n` written out
+    (f'"key": "{_BODY}\\nq8Zk1yT2\\n-----END PRIVATE KEY-----\\n", "user": "deploy"',
+     ['"key": "', '", "user": "deploy"'], [_BODY, "q8Zk1yT2"]),
+    (f'{{"key": "-----BEGIN PRIVATE KEY-----\\n{_BODY}\\nq8Zk1yT2',
+     ['{"key": "'], [_BODY, "q8Zk1yT2"]),
+    # an encrypted key's headers do not hide its lines
+    (f"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+     f"DEK-Info: AES-128-CBC,0F1E2D3C4B5A69780F1E2D3C4B5A6978\n\n{_BODY}\nq8Zk1yT2",
+     [], [_BODY, "q8Zk1yT2"]),
+])
+def test_half_a_pem_block_takes_only_the_keys_lines(text, kept, gone):
+    out = S.scrub(text)
+    for part in kept:
+        assert part in out, out
+    for part in gone:
+        assert part not in out, out
+    assert "[private-key redacted]" in out
+    assert S.scrub(out) == out, "not idempotent"

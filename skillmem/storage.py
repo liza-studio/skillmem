@@ -63,12 +63,16 @@ _SECRET_ASSIGN = _re.compile(
 # 0.13.1. Every pattern starts at a fixed word or at the start of a run and is
 # bounded after it: the filter reads hook input, where a regex that goes
 # quadratic on a 300 KB paste is a hook that hangs.
-# A block the transcript window cut in half: BEGIN with no END, END with no BEGIN.
-_PEM_HEAD = _re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?")
-_PEM_END = _re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
-_PEM_BODY_CHARS = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-                   "+/=\\ \t\r\n")
+# A block the transcript window cut in half: BEGIN with no END, END with no
+# BEGIN. What goes with the marker is the key's own lines, the runs of base64
+# next to it, and not the prose around them: `Never deploy on Friday` above an
+# END and `and lives in keys/` after a BEGIN stay.
+_PEM_HALF = _re.compile(r"-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----")
+_PEM_RUN = _re.compile(r"[A-Za-z0-9+/=]+")
+_PEM_RUN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+# between the lines: a newline, or `\n` as JSON writes it; an encrypted
+# key's two headers
+_PEM_GAP = _re.compile(r"(?:\s|\\[nrt])*(?:(?:Proc-Type|DEK-Info):[^\n\\]{0,200}(?:\s|\\[nrt])*)*")
 _TOKEN_PREFIX = _re.compile(
     r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsur]_[A-Za-z0-9]{30,}"
     r"|xox[abeprs]-[A-Za-z0-9\-]{10,}|hf_[A-Za-z0-9]{20,})")
@@ -957,19 +961,57 @@ class MemoryItem:
 def scrub(text: str) -> str:
     """What is stored, and what a hook passes on, in place of ``text``."""
     text = _scrub_blocks_0_13(text)
-    text = _PEM_HEAD.sub("[private-key redacted]", text)
-    if "PRIVATE KEY-----" in text:     # an END whose BEGIN was cut off
-        kept, at = [], 0
-        for m in _PEM_END.finditer(text):
-            kept += [text[at:m.start()].rstrip(_PEM_BODY_CHARS), " [private-key redacted]"]
-            at = m.end()
-        text = "".join(kept) + text[at:]
+    if "PRIVATE KEY-----" in text:     # what is left is half a block
+        text = _scrub_half_pem(text)
     text = _TOKEN_PREFIX.sub("[api-key redacted]", text)
     text = _URL_PASSWORD.sub(r"\1:[secret redacted]@", text)
     text = _AUTH_HEADER.sub(r"\1[secret redacted]", text)
     text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
     text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
     return _scrub_assign(text)
+
+
+def _key_line(run: str) -> bool:
+    """A run of base64 beside a PEM marker is the key's, unless it reads as a
+    word or a number: a key's line has a digit, a sign or a capital inside."""
+    return not (run.isdigit() or run.isalpha() and (run.islower() or run.istitle()))
+
+
+def _scrub_half_pem(text: str) -> str:
+    """A BEGIN with no END takes the key's lines after it, an END with no
+    BEGIN those before it. Each character is read once."""
+    out, at = [], 0
+    for m in _PEM_HALF.finditer(text):
+        start, end = m.span()
+        if start < at:
+            continue
+        if m[0].startswith("-----BEGIN"):
+            while True:
+                run = _PEM_RUN.match(text, _PEM_GAP.match(text, end).end())  # type: ignore[union-attr]
+                if run is None or not _key_line(run[0]):
+                    break
+                end = run.end()
+        else:
+            while True:
+                stop = start
+                while stop > at:
+                    if text[stop - 1].isspace():
+                        stop -= 1
+                    elif stop - 2 >= at and text[stop - 2] == "\\" and text[stop - 1] in "nrt":
+                        stop -= 2
+                    else:
+                        break
+                first = stop
+                while first > at and text[first - 1] in _PEM_RUN_CHARS:
+                    first -= 1
+                if at < first < stop and text[first - 1] == "\\" and text[first] in "nrt":
+                    first += 1          # the letter is the escape's, not the run's
+                if first == stop or not _key_line(text[first:stop]):
+                    break
+                start = first
+        out += [text[at:start], "[private-key redacted]"]
+        at = end
+    return "".join(out) + text[at:] if out else text
 
 
 def _scrub_assign(text: str) -> str:
