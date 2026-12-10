@@ -73,6 +73,21 @@ def _limit(args: dict[str, Any], default: int, cap: int = 100) -> int:
     return max(1, min(n, cap))
 
 
+def _semantic(payload: dict[str, Any], found: int) -> dict[str, Any]:
+    """Say whether the semantic layer took part in this answer. Without it a
+    query matches only words that occur in a record, in the query's language:
+    nothing found then is not "nothing is there"."""
+    from . import embed
+    payload["semantic"] = embed.available()
+    if not found and not payload["semantic"]:
+        payload["warning"] = (
+            "Nothing found, and the semantic layer is off (not installed, or "
+            "MEM_SEMANTIC=0): only records containing the query's own words could "
+            "match. Try other wording, or the record's other language, before "
+            "concluding there is nothing. `skillmem doctor` says why it is off.")
+    return payload
+
+
 def _tool_search(args: dict[str, Any]) -> list[TextContent]:
     query = (args.get("query") or "").strip()
     if not query:
@@ -99,7 +114,7 @@ def _tool_search(args: dict[str, Any]) -> list[TextContent]:
         })
         for h in hits
     ]
-    return _ok({"count": len(summary), "results": summary})
+    return _ok(_semantic({"count": len(summary), "results": summary}, len(summary)))
 
 
 def _tool_get(args: dict[str, Any]) -> list[TextContent]:
@@ -303,7 +318,7 @@ def _tool_recall(args: dict[str, Any]) -> list[TextContent]:
             "Their bodies are wrapped in a frame; the owner approves one with "
             "`skillmem trust <slug>`."
         )
-    return _ok(payload)
+    return _ok(_semantic(payload, len(results)))
 
 
 #: Evidence nothing outside the agent can back over MCP: there is no signal

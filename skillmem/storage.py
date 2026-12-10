@@ -1483,9 +1483,9 @@ _RESTORED = frozenset({"freshness_until", "strength", "origin", "owner_seal", "u
 SURFACES: dict[str, dict[str, Any]] = {
     "cli":     {"names": {"kind", "project", "ttl_days", "agent", "tags"}, "approves": True},
     "mcp":     {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
-                "agents": True},
+                "agents": True, "new_slug": True},
     "http":    {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
-                "agents": True},
+                "agents": True, "new_slug": True},
     "dump":    {"names": _META | _RESTORED, "restores": True},
     "note":    {"names": _META | {"strength"}},
     "migrate": {"names": {"kind", "source_session"}},
@@ -1494,6 +1494,22 @@ SURFACES: dict[str, dict[str, Any]] = {
     "library": {"names": _META | _RESTORED},
 }
 
+
+
+# What an agent may name a NEW record. The rows that are there keep their
+# slugs (read, updated, reinforced as before), and so do files the owner's
+# memory directory is imported from, whose names are not the agent's to pick.
+_NEW_SLUG = _re.compile(r"[a-z0-9]+(?:(?:[_-]+|\.)[a-z0-9]+)*\Z")
+NEW_SLUG_MAX = 120
+
+
+def _check_new_slug(slug: str) -> None:
+    if len(slug) > NEW_SLUG_MAX or not _NEW_SLUG.match(slug):
+        raise ValueError(
+            f"invalid slug {slug[:80]!r}: a new record's slug is lowercase latin "
+            f"letters and digits joined by '-', '_' or single dots, at most "
+            f"{NEW_SLUG_MAX} characters, with no spaces, '/' or '..' "
+            f"(for example skill-deploy-nginx)")
 
 
 def _owner(surface: str) -> bool:
@@ -1618,6 +1634,8 @@ def upsert(
         # from the raw body they kept what scrub removed, past approval (INV-07)
         _replace_links_inner(conn, item.slug, extract_wikilinks(full_body))
         if row is None:
+            if policy.get("new_slug"):
+                _check_new_slug(item.slug)
             conn.execute(
                 f"INSERT INTO memory_items ({', '.join(new)}) "
                 f"VALUES ({', '.join('?' * len(new))})", tuple(new.values()))

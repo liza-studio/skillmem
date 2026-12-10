@@ -642,3 +642,68 @@ def test_the_pending_file_is_replaced_not_rewritten(home, monkeypatch):
     assert H._read_pending("sess-1") == {"pending": [], "offered": ["a", "b"]}
     assert path.stat().st_ino != before
     assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+# --------------------------------------------------------------------------- #
+# H5: was the semantic layer there; what a new record may be called
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("on", [True, False])
+def test_search_and_recall_say_whether_the_semantic_layer_took_part(mcp, monkeypatch, on):
+    from skillmem import embed
+    monkeypatch.setattr(embed, "available", lambda: on)
+    if not on:
+        monkeypatch.setenv("MEM_SEMANTIC", "0")
+    assert _learn(mcp, "skill-nginx-reload")["ok"]
+    for tool, query in ((mcp._tool_search, "nginx"), (mcp._tool_recall, "reload nginx config")):
+        found = _answer(tool({"query": query}))
+        assert found["count"] >= 1 and found["semantic"] is on
+        assert "semantic layer is off" not in found.get("warning", "")
+        nothing = _answer(tool({"query": "zzzqqq-nothing-like-this"}))
+        assert nothing["count"] == 0 and nothing["semantic"] is on
+        assert ("semantic layer is off" in nothing.get("warning", "")) is (not on)
+
+
+BAD_SLUGS = ["../etc/passwd", "a/b", "a..b", "with space", "Skill-Deploy", "скилл-деплой",
+             "skill\nnewline", ".hidden", "-lead", "trail-", "a\\b", "x" * 121, "tab\tslug"]
+GOOD_SLUGS = ["skill-deploy-nginx", "skill_deploy.v2", "a", "2026-12-10-note", "a--b", "x" * 120]
+
+
+@pytest.mark.parametrize("slug", BAD_SLUGS)
+def test_a_new_record_with_a_bad_slug_is_refused_and_told_why(mcp, slug):
+    for refused in (_learn(mcp, slug, check_conflicts=False),
+                    _answer(mcp._tool_write({"slug": slug, "title": "t",
+                                             "body": "some body text", "check_conflicts": False}))):
+        assert "invalid slug" in refused.get("error", ""), refused
+        assert "lowercase" in refused["error"] and "skill-deploy-nginx" in refused["error"]
+    assert S.get(mcp._shared_conn(), slug) is None
+
+
+@pytest.mark.parametrize("slug", GOOD_SLUGS)
+def test_a_new_record_with_a_plain_slug_is_written(mcp, slug):
+    assert _answer(mcp._tool_write({"slug": slug, "title": "t", "body": "some body text",
+                                    "check_conflicts": False})).get("ok")
+
+
+@pytest.mark.parametrize("slug", ["Skill-Deploy", "скилл-деплой", "with space", "a..b"])
+def test_records_with_old_slugs_are_read_and_updated_as_before(mcp, slug):
+    conn = mcp._shared_conn()
+    S.upsert(conn, S.MemoryItem(slug=slug, kind="skill", title="old one",
+                                body=S.skill_body("old trigger", "old steps", "success", None)))
+    assert _answer(mcp._tool_get({"slug": slug}))["slug"] == slug
+    assert _answer(mcp._tool_update({"slug": slug, "body": "new words here", "reason": "fix"})).get("ok")
+    assert S.get(conn, slug).body == "new words here"
+    assert "error" not in _answer(mcp._tool_reinforce({"slug": slug}))
+
+
+def test_files_and_the_owner_at_a_terminal_name_records_as_before(home):
+    """The rule is for what an agent names. A memory file's name is not the
+    agent's to pick (and is Cyrillic often enough), nor is the owner's own."""
+    conn = _conn(home)
+    S.upsert(conn, S.MemoryItem(slug="Заметка владельца", kind="note", title="t", body="b"))
+    S.upsert(conn, S.MemoryItem(slug="правило-из-файла", kind="note", title="t", body="b"),
+             surface="migrate")
+    assert S.get(conn, "Заметка владельца") and S.get(conn, "правило-из-файла")
+    with pytest.raises(ValueError, match="invalid slug"):
+        S.upsert(conn, S.MemoryItem(slug="Плохой", kind="note", title="t", body="b"),
+                 surface="http", check_conflicts=False)
