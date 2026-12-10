@@ -60,6 +60,41 @@ _SECRET_ASSIGN = _re.compile(
     r"""(?i)\b(password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token)\b"""
     r"""(\s*[:=]\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
 )
+# 0.13.1. Every pattern starts at a fixed word or at the start of a run and is
+# bounded after it: the filter reads hook input, where a regex that goes
+# quadratic on a 300 KB paste is a hook that hangs.
+# A block the transcript window cut in half: BEGIN with no END, END with no BEGIN.
+_PEM_HEAD = _re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?")
+_PEM_END = _re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_PEM_BODY_CHARS = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+                   "+/=\\ \t\r\n")
+_TOKEN_PREFIX = _re.compile(
+    r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsur]_[A-Za-z0-9]{30,}"
+    r"|xox[abeprs]-[A-Za-z0-9\-]{10,}|hf_[A-Za-z0-9]{20,})")
+# GITHUB_TOKEN=, db_password=, CLIENT_SECRET=, OPENAI_API_KEY=, пароль: — the
+# name may carry a prefix (`\b` does not fall between `_` and a letter, which
+# is how these passed _SECRET_ASSIGN). `*_KEY` only in capitals, as the
+# environment writes it: `sort_key=created_at` is not a secret.
+_SECRET_ASSIGN_WIDE = _re.compile(
+    r"""(?i)(?<![A-Za-z0-9_\-])"""
+    r"""((?:[A-Za-z0-9]+[_\-])*(?:password|passwd|pwd|secret|token|api[_\-]?key|пароль)"""
+    r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
+    r"""(\s*[:=]\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
+)
+# --password X, --token X; not another option or a variable's name after it
+_SECRET_FLAG = _re.compile(
+    r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
+    r"""(?![\-$\[])([^\s"',;]{4,})""")
+_AUTH_HEADER = _re.compile(
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?)(?!bearer\b|basic\b|\[)([^\s"',;]{8,})""")
+# "Basic settings" is prose: a credential has a digit, a case change or padding
+_AUTH_SCHEME = _re.compile(
+    r"(?i)\b(bearer|basic)(\s+)(?=[A-Za-z0-9._~+/\-]{0,4096}(?-i:\d|[a-z][A-Z]|=))"
+    r"([A-Za-z0-9._~+/=\-]{16,})")
+# scheme://user:password@host — postgres, mysql, mongodb, redis, amqp, https
+_URL_PASSWORD = _re.compile(
+    r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^\s:/@]{0,64}):([^\s@/]{1,256})@")
 _WIKILINK = _re.compile(r"\[\[([^\]\n]+?)\]\]")
 
 
@@ -897,6 +932,27 @@ class MemoryItem:
 
 
 def scrub(text: str) -> str:
+    """What is stored, and what a hook passes on, in place of ``text``."""
+    text = _scrub_0_13(text)
+    text = _PEM_HEAD.sub("[private-key redacted]", text)
+    if "PRIVATE KEY-----" in text:     # an END whose BEGIN was cut off
+        kept, at = [], 0
+        for m in _PEM_END.finditer(text):
+            kept += [text[at:m.start()].rstrip(_PEM_BODY_CHARS), " [private-key redacted]"]
+            at = m.end()
+        text = "".join(kept) + text[at:]
+    text = _TOKEN_PREFIX.sub("[api-key redacted]", text)
+    text = _URL_PASSWORD.sub(r"\1:[secret redacted]@", text)
+    text = _AUTH_HEADER.sub(r"\1[secret redacted]", text)
+    text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
+    text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
+    text = _SECRET_ASSIGN_WIDE.sub(r"\1\2\3[secret redacted]\5", text)
+    return text
+
+
+def _scrub_0_13(text: str) -> str:
+    """The filter as it was through 0.13.0. A record stored then is compared
+    with it (see upsert): the wider filter is for text that is new."""
     text = _PRIVATE_BLOCK.sub("[private redacted]", text)
     text = _PEM_KEY.sub("[private-key redacted]", text)
     text = _API_KEY.sub("[api-key redacted]", text)
@@ -1480,6 +1536,7 @@ def upsert(
     if isinstance(item.strength, bool) or not 0 <= float(item.strength) <= STRENGTH_CAP:
         # above the cap, the next reinforcement "capped" a rule down (INV-03)
         raise ValueError(f"invalid strength {item.strength!r}: 0..{STRENGTH_CAP}")
+    given_title, given_body = item.title, item.body
     item.title = scrub(item.title)
     full_body = scrub(item.body)
     content_hash = _hash(item.title, full_body)
@@ -1497,6 +1554,15 @@ def upsert(
     with tx(conn):
         row = conn.execute("SELECT * FROM memory_items WHERE slug = ?",
                            (item.slug,)).fetchone()
+        if row is not None and not (row["title"] == item.title and _matches_hash(
+                item.title, full_body, row["content_hash"])):
+            # A record stored before 0.13.1 and given again word for word (the
+            # same file imported again, its own text sent back) is the same
+            # record: a wider filter does not rewrite it or cost it its approval.
+            old_title, old_body = _scrub_0_13(given_title), _scrub_0_13(given_body)
+            if row["title"] == old_title and _matches_hash(
+                    old_title, old_body, row["content_hash"]):
+                item.title, full_body = old_title, old_body
         same_text = (row is not None and row["title"] == item.title
                      and _matches_hash(item.title, full_body, row["content_hash"]))
         if same_text:
