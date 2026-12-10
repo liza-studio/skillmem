@@ -357,7 +357,7 @@ def _fake_model(monkeypatch, answer: str) -> list[dict]:
         calls.append({"argv": list(argv), **kw})
         return SimpleNamespace(stdout=answer.encode("utf-8"), returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     return calls
 
 
@@ -413,3 +413,165 @@ def test_a_secret_across_the_edge_of_the_window_leaves_no_tail(recap_env, monkey
         assert "и так далее" in sent
         assert secret[-20:] not in sent, f"the tail of the value was sent (cut at {cut})"
     assert len(calls) == 3, _events(recap_env)
+
+
+# --------------------------------------------------------------------------- #
+# H3: the recap's child dies with its timeout, the watchdog and the hook
+# --------------------------------------------------------------------------- #
+
+import signal                                            # noqa: E402
+import subprocess                                        # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+posix = pytest.mark.skipif(os.name == "nt", reason="process groups; a shell script for claude")
+
+# a `claude` that never answers and has a child of its own
+SLOW_CLAUDE = '#!/bin/sh\nsleep 60 &\necho "$$ $!" > "$PIDFILE"\nsleep 60\n'
+
+
+def _alive(pid: int) -> bool:
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
+def _pids(pidfile: Path, wait: float = 10) -> list[int]:
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        if pidfile.exists() and len(pidfile.read_text().split()) == 2:
+            return [int(p) for p in pidfile.read_text().split()]
+        time.sleep(0.05)
+    raise AssertionError("the stand-in claude did not start")
+
+
+def _all_dead(pids: list[int], wait: float = 5) -> bool:
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        if not any(_alive(p) for p in pids):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _reap(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+@pytest.fixture
+def slow_claude(tmp_path: Path) -> dict:
+    home = tmp_path / "home"
+    (home / "bin").mkdir(parents=True)
+    claude = home / "bin" / "claude"
+    claude.write_text(SLOW_CLAUDE, encoding="utf-8")
+    claude.chmod(0o755)
+    transcript = home / "sess.jsonl"
+    transcript.write_text("\n".join(
+        json.dumps({"type": "user", "message": {"content": f"question {i} about the deploy"}})
+        for i in range(25)) + "\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SKILLMEM_", "MEM_", "XDG_"))}
+    env.update(HOME=str(home), SKILLMEM_HOME=str(home / "store"),
+               SKILLMEM_STATE_DIR=str(home / "state"), PYTHONPATH=str(ROOT),
+               PIDFILE=str(home / "pids"),
+               PATH=f"{home / 'bin'}{os.pathsep}{env.get('PATH', '')}")
+    return {"claude": claude, "env": env, "pidfile": home / "pids",
+            "log": home / "state" / "hooks.log",
+            "stdin": json.dumps({"session_id": SID, "transcript_path": str(transcript),
+                                 "hook_event_name": "Stop"}).encode()}
+
+
+@posix
+def test_the_timeout_kills_the_child_and_what_it_started(slow_claude):
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        H._run_child([str(slow_claude["claude"])], input=b"", timeout=1.0,
+                     env=slow_claude["env"])
+    pids = _pids(slow_claude["pidfile"])
+    try:
+        assert time.monotonic() - started < 8
+        assert _all_dead(pids), "a process of the child's group outlived the timeout"
+        assert not H._children
+    finally:
+        _reap(pids)
+
+
+@posix
+def test_the_child_runs_in_its_own_process_group(slow_claude):
+    slow_claude["claude"].write_text('#!/bin/sh\nps -o pgid= -p $$\n', encoding="utf-8")
+    done = H._run_child([str(slow_claude["claude"])], input=b"", timeout=10,
+                        env=slow_claude["env"])
+    assert done.returncode == 0
+    assert int(done.stdout.split()[0]) != os.getpgrp()
+
+
+@posix
+def test_the_watchdog_takes_the_child_down_with_the_hook(slow_claude):
+    # the limits scaled down, the reserve off: the watchdog comes first
+    driver = ("import sys, skillmem.hooks as H; "
+              "H.RECAP_HOOK_LIMIT.update(Stop=7, SessionEnd=7); H.RECAP_RESERVE = -100; "
+              "from skillmem.cli import main; main(['hook', 'session-recap'])")
+    result = subprocess.run([sys.executable, "-P", "-c", driver], input=slow_claude["stdin"],
+                            capture_output=True, env=slow_claude["env"], cwd=ROOT, timeout=30)
+    pids = _pids(slow_claude["pidfile"])
+    try:
+        assert result.returncode == 0, result.stderr
+        (ev,) = [json.loads(l) for l in slow_claude["log"].read_text().splitlines()]
+        assert ev["reason"] == "watchdog after 2s" and ev["ms"] >= 1900
+        assert _all_dead(pids), "the child outlived the hook the watchdog ended"
+    finally:
+        _reap(pids)
+
+
+@posix
+def test_sigterm_to_the_hook_takes_the_child_down_and_is_logged(slow_claude):
+    """Claude Code ends a hook that ran out of its time; so can anyone."""
+    hook = subprocess.Popen(
+        [sys.executable, "-P", "-c", "from skillmem.cli import main; main(['hook', 'session-recap'])"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=slow_claude["env"], cwd=ROOT)
+    hook.stdin.write(slow_claude["stdin"])
+    hook.stdin.close()
+    pids = _pids(slow_claude["pidfile"])
+    try:
+        hook.send_signal(signal.SIGTERM)
+        hook.wait(timeout=15)
+        assert _all_dead(pids), "the child outlived a hook that was told to stop"
+        (ev,) = [json.loads(l) for l in slow_claude["log"].read_text().splitlines()]
+        assert (ev["status"], ev["reason"]) == ("failed", "terminated (SIGTERM)")
+        assert isinstance(ev["ms"], int)
+    finally:
+        hook.kill()
+        _reap(pids)
+
+
+def test_every_recap_writes_how_long_it_took(recap_env, monkeypatch):
+    """`ms` on the hook log line: for a recap that wrote its note and for one
+    whose model ran out of time."""
+    _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    _hook(recap_env, "session-recap", hook_event_name="Stop")
+
+    def late(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(H, "_run_child", late)
+    _hook(recap_env, "session-recap", hook_event_name="SessionEnd")
+    done, cut = _events(recap_env)
+    assert done["status"] == "ok" and isinstance(done["ms"], int) and done["ms"] >= 0
+    assert cut["status"] == "failed" and cut["reason"].startswith("timeout after")
+    assert isinstance(cut["ms"], int)
+
+
+def test_the_models_time_is_counted_from_the_hooks_limit_not_35_seconds(recap_env, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    _hook(recap_env, "session-recap", hook_event_name="Stop")
+    stop = H.RECAP_HOOK_LIMIT["Stop"] - H.RECAP_WATCHDOG_MARGIN - H.RECAP_RESERVE
+    assert stop == 75 and min(H.RECAP_TIMEOUT, stop) - 2 <= calls[0]["timeout"] <= stop
+    assert calls[0]["timeout"] > 35
+    monkeypatch.setattr(H, "RECAP_TIMEOUT", 600)        # the hook's limit holds it, nothing else
+    recap_env["session_id"] = "eeee5555-ffff-0000-1111-222233334444"
+    _hook(recap_env, "session-recap", hook_event_name="Stop")
+    assert stop - 2 <= calls[1]["timeout"] <= stop

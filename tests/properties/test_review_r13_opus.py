@@ -38,7 +38,7 @@ def test_manual_recap_exits_zero_only_when_the_record_was_written(outcome):
         transcript = _transcript(root, 5 if outcome == "short" else 25)
         calls = []
         patch.setattr(H.shutil, "which", lambda *_: None if outcome == "no-claude" else "/fake/claude")
-        patch.setattr(H.subprocess, "run", _model(calls, rc=1 if outcome == "model-failed" else 0))
+        patch.setattr(H, "_run_child", _model(calls, rc=1 if outcome == "model-failed" else 0))
         if outcome == "index-refused":
             def refuse(*args, **kwargs):
                 raise S.MemoryConflict("refused")
@@ -67,7 +67,7 @@ def test_second_stop_rereads_the_debounce_stamp_under_the_session_lock():
         patch.delenv("SKILLMEM_RECAP_FORCE", raising=False)
         calls = []
         patch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
-        patch.setattr(H.subprocess, "run", _model(calls))
+        patch.setattr(H, "_run_child", _model(calls))
         payload = {"session_id": transcript.stem, "transcript_path": str(transcript)}
         first = threading.Thread(target=H.run_recap, args=(payload,))
         real_filter = H._filter_transcript

@@ -155,7 +155,8 @@ class HookCommand(click.Command):
             return result
         except (Exception, SystemExit) as exc:
             # the type only: a message can quote the input (INV-10)
-            _event_end(event, STATUS_FAILED, f"error {type(exc).__name__}")
+            _event_end(event, STATUS_FAILED, "terminated (SIGTERM)"
+                       if isinstance(exc, _Terminated) else f"error {type(exc).__name__}")
             return None
         finally:
             _event_forget(event)
@@ -169,6 +170,7 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
                    from_signal: bool) -> None:
     """Report the kill, then exit. The timer and the alarm fire together: the
     first one reports, and the other must not cut its line short."""
+    _kill_children()    # the recap's `claude -p` does not outlive the hook
     if not dying.acquire(blocking=False):
         if from_signal:
             # The alarm must exit whatever the timer thread is doing: this is
@@ -188,6 +190,62 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
         writer.join(0.5)
     finally:
         os._exit(0)     # whatever became of the line
+
+
+# The recap's `claude -p`, while it runs. It leads its own process group, so
+# it and whatever it started can be killed together: on its timeout, by the
+# watchdog, and when the hook itself is told to stop (SIGTERM).
+_children: set[Any] = set()
+
+
+def _kill_group(proc: Any) -> None:
+    try:
+        if os.name == "nt":
+            proc.kill()         # no process groups there: the child alone
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)   # not yet reaped: the id is still its own
+    except OSError:
+        pass
+
+
+def _kill_children() -> None:
+    for proc in list(_children):
+        _kill_group(proc)
+
+
+class _Terminated(SystemExit):
+    """SIGTERM while the recap's child ran."""
+
+
+def _run_child(argv: list[str], *, input: bytes, timeout: float,
+               env: dict[str, str]) -> Any:
+    """``subprocess.run`` for the recap's child, in a process group of its
+    own. On the timeout, on SIGTERM and on anything else that ends the wait
+    the whole group is killed before the error goes on."""
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env,
+                            start_new_session=os.name != "nt")
+    _children.add(proc)
+    handled = (hasattr(signal, "SIGTERM")
+               and threading.current_thread() is threading.main_thread())
+    if handled:
+        def stop(*_: Any) -> None:
+            raise _Terminated(143)
+        previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        _kill_group(proc)
+        try:
+            proc.communicate(timeout=5)     # reaped, its pipes closed
+        except Exception:
+            pass
+        raise
+    finally:
+        _children.discard(proc)
+        if handled:
+            signal.signal(signal.SIGTERM, previous)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 class HookGroup(click.Group):
@@ -2361,10 +2419,10 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
         left = deadline - time.monotonic()
         if left < 3:        # a retry with no time to answer in is not started
             raise subprocess.TimeoutExpired(claude_bin, budget)
-        proc = subprocess.run(
+        proc = _run_child(
             [claude_bin, "-p", "--model", RECAP_MODEL, *flags],
             input=(RECAP_PROMPT + payload + "\n---\n").encode("utf-8"),
-            capture_output=True, timeout=left,
+            timeout=left,
             # the child's own Stop hook must not recap the recap
             env={**os.environ, "SKILLMEM_NO_RECAP": "1", RECAP_CHILD_ENV: "1"},
         )

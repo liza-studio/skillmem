@@ -94,7 +94,7 @@ def _model(monkeypatch, *, answer: str = ANSWER, replies: list | None = None) ->
             return replies.pop(0)
         return SimpleNamespace(stdout=answer.encode("utf-8"), returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     return calls
 
 
@@ -212,7 +212,7 @@ def test_retries_share_one_deadline(db, log, session, monkeypatch):
         clock[0] += 4                                    # every call takes 4 s
         return _unknown("--settings" if len(given) == 1 else "--no-session-persistence")
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     assert H.run_recap({**session, "hook_event_name": "Manual", "force": True}) \
         == "timeout after 6s"
     assert given == [6]                 # 2 s left: no second call
@@ -231,7 +231,7 @@ def test_the_timeout_in_the_log_is_the_time_the_model_had(db, log, session, monk
     def run(argv, **kw):
         raise subprocess.TimeoutExpired(argv, kw["timeout"])
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     _hook(db, "session-recap", {**session, "hook_event_name": "Stop"})
     (ev,) = _events(log)
     assert (ev["status"], ev["event"]) == ("failed", "Stop")
