@@ -4,9 +4,15 @@
 
 Hardening: what the secret filter cuts and where it is applied, a recap child
 that cannot outlive its hook, and an import that no longer locks other
-sessions out of the database. Everything below the first ten entries was
+sessions out of the database. Everything below the first eleven entries was
 already on this line of code, unreleased, since 0.13.0.
 
+- **A resumed session is not briefed twice.** SessionStart's `inject` and
+  `session-history` read `source` from the hook's input and print nothing on
+  `resume` (logged as `skip:resume`): the conversation being resumed already
+  holds what the first start put in. `startup`, `clear`, `compact`, `fork`,
+  an unknown value, no field and no input at all are briefed as before;
+  `mcp-guard` runs on every start.
 - **Stop's recap no longer calls a model.** After a turn the hook writes a
   mechanical note from the transcript: the last requests, the files changed,
   the tools used, how the last answer began, and the request that got no

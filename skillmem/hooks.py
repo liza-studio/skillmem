@@ -276,6 +276,59 @@ def _read_input() -> dict[str, Any]:
     return data
 
 
+def resumed(data: dict[str, Any]) -> bool:
+    """SessionStart's `source` is "resume": the session's transcript already
+    holds what its first start was given, and saying it again only spends
+    context. Every other value (startup, clear, compact, fork, one this
+    version does not know) and no value at all are a start."""
+    return data.get("source") == "resume"
+
+
+def read_input_if_any(wait: float = 0.5) -> dict[str, Any]:
+    """The hook input for a command that is also run by hand (`inject`):
+    nothing at a terminal, and nothing when no input arrives in ``wait``
+    seconds (a caller that left stdin open and silent must not hang it)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        try:
+            fd = sys.stdin.fileno()
+        except (OSError, ValueError):       # not a real file: all of it is there
+            return _read_input()
+    except Exception:
+        return {}
+    chunks: list[bytes] = []
+    done = threading.Event()
+
+    def read() -> None:
+        # os.read, not the buffered reader: a thread left inside that one
+        # holds its lock at interpreter exit
+        try:
+            while sum(map(len, chunks)) <= HOOK_INPUT_MAX_BYTES:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    done.set()
+                    return
+                chunks.append(chunk)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+    except RuntimeError:
+        return {}
+    if not done.wait(wait):
+        return {}
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception:
+        return {}
+    data = data if isinstance(data, dict) else {}
+    _event_input(data)
+    return data
+
+
 def _emit(event: str, context: str) -> None:
     print(json.dumps(
         {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}},
@@ -1802,6 +1855,9 @@ def session_history() -> None:
     """Top-3 freshest session-*.md from project memory → "where we left off" context."""
     data = _read_input()
     _prune_dedup_files()
+    if resumed(data):
+        _outcome(STATUS_SKIP, "skip:resume")
+        return
     memory_dir = _memory_dir_for(data)
     if memory_dir is None:
         _outcome(STATUS_SKIP, "skip:no-memory-dir")
@@ -2479,7 +2535,7 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     # note on disk: it needs no model, no `claude` and no slot. The model's
     # recap, when one is made below, replaces it; when none is (Stop, every
     # slot busy, no answer in time), this is the note that stays.
-    as_before = recap_stop_calls_model()   # then no mechanical note at all
+    as_before = recap_stop_calls_model()     # the model on Stop, and no mechanical note
     by_model = force or as_before
     if not as_before:
         try:
@@ -2500,14 +2556,14 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
                 return problem
         elif not by_model:
             return "skip:unchanged" if mechanical else "skip:no-text"
-        if not by_model:
-            try:        # the attempt, for the rate limit above
-                stamp.parent.mkdir(parents=True, exist_ok=True)
-                stamp.write_text(str(os.getpid()), encoding="utf-8")
-            except OSError:
-                pass
-            _index_left_behind(None, limit=5)
-            return ""
+    if not by_model:
+        try:        # the attempt, for the rate limit above
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+        _index_left_behind(None, limit=5)
+        return ""
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:

@@ -371,6 +371,10 @@ def inject(
     per_kind: int,
 ) -> None:
     """Compact title-only briefing for SessionStart hook."""
+    from . import hooks as _hooks
+    if _hooks.resumed(_hooks.read_input_if_any()):
+        _hooks._outcome(_hooks.STATUS_SKIP, "skip:resume")
+        return
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     brief = S.briefing(

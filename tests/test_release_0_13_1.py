@@ -1011,3 +1011,65 @@ def test_one_variable_brings_the_model_back_to_stop(worked, monkeypatch):
     note = _note_text(worked)
     assert "## DECISIONS" in note and "recap: mechanical" not in note
     assert "(mechanical)" not in json.dumps(_events(worked))
+
+
+# --------------------------------------------------------------------------- #
+# step 12: a resumed session is not briefed a second time
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def briefed(recap_env) -> dict:
+    conn = S.connect(recap_env["db"])
+    S.upsert(conn, S.MemoryItem(slug="feedback-deploy-gate", kind="feedback",
+                                title="Deploy only through the gate", body="No hotfixes."))
+    conn.execute("UPDATE memory_items SET trusted_at = 1, trusted_by = 'owner'")
+    conn.close()
+    recap_env["memory"].mkdir()
+    (recap_env["memory"] / "session-2026-12-09-abcd1234ffff.md").write_text(
+        "---\nname: s\n---\n\n## DONE\nyesterday's recap\n", encoding="utf-8")
+    return recap_env
+
+
+def _inject(env: dict, stdin: str) -> str:
+    result = CliRunner().invoke(cli_main, ["--db", str(env["db"]), "inject"], input=stdin,
+                                catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+@pytest.mark.parametrize("source", ["startup", "clear", "compact", "fork", "something-new", None])
+def test_a_start_is_briefed_whatever_it_is_called(briefed, source):
+    payload = {"hook_event_name": "SessionStart"}
+    if source is not None:
+        payload["source"] = source
+    assert "feedback-deploy-gate" in _inject(briefed, json.dumps(payload))
+    assert "yesterday's recap" in _hook(briefed, "session-history", **payload)
+
+
+def test_a_resumed_session_gets_nothing_from_session_start(briefed):
+    payload = {"hook_event_name": "SessionStart", "source": "resume"}
+    assert _inject(briefed, json.dumps(payload)) == ""
+    assert _hook(briefed, "session-history", **payload) == ""
+    reasons = [(e["hook"], e["status"], e["reason"]) for e in _events(briefed)]
+    assert reasons == [("inject", "skip", "skip:resume"),
+                       ("session-history", "skip", "skip:resume")]
+
+
+@pytest.mark.parametrize("stdin", ["", "not json", "[1, 2]", '{"source": 7}', "{}"])
+def test_inject_by_hand_or_with_odd_input_is_as_before(briefed, stdin):
+    assert "feedback-deploy-gate" in _inject(briefed, stdin)
+
+
+@posix
+def test_inject_does_not_wait_for_a_stdin_that_stays_open_and_silent(briefed):
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "SKILLMEM_DB": str(briefed["db"])}
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-c", "from skillmem.cli import main; main(['inject'])"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=ROOT)
+    try:
+        started = time.monotonic()
+        out = proc.stdout.read()                # stdin is never written to or closed
+        assert b"feedback-deploy-gate" in out and time.monotonic() - started < 4
+        assert proc.wait(timeout=5) == 0
+    finally:
+        proc.kill()
