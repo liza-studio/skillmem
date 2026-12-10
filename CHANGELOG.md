@@ -4,8 +4,9 @@
 
 Hardening: what the secret filter cuts and where it is applied, a recap child
 that cannot outlive its hook, and an import that no longer locks other
-sessions out of the database. Everything below the first eleven entries was
-already on this line of code, unreleased, since 0.13.0.
+sessions out of the database. Everything from "Four fixes from a review of
+the whole 0.14 branch" down was already on this line of code, unreleased,
+since 0.13.0.
 
 - **A resumed session is not briefed twice.** SessionStart's `inject` and
   `session-history` read `source` from the hook's input and print nothing on
@@ -20,8 +21,12 @@ already on this line of code, unreleased, since 0.13.0.
   the note passes the secret filter. The model is called once, at SessionEnd,
   and its recap replaces the mechanical note; with no free slot or no answer
   the mechanical note stays. A note a model wrote is never replaced by a
-  mechanical one. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on
-  Stop, exactly as through 0.13.0.
+  mechanical one: when the session goes on after it, what was done since is
+  added below the model's text, under `## AFTER THIS RECAP (mechanical)`,
+  rewritten as the session goes on, and the model's next recap replaces
+  both. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on Stop, as
+  through 0.13.0; a final recap that finds every slot busy then leaves the
+  mechanical note, where 0.13.0 ran without a slot.
 - **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,
   `CLIENT_SECRET=` and `*_KEY=` passed it: `\b` does not fall between `_` and
   a letter. Also cut now: `Authorization:` values, `Bearer` / `Basic`
@@ -56,6 +61,19 @@ already on this line of code, unreleased, since 0.13.0.
   `os.environ["API_TOKEN"]`, `process.env.API_KEY`, `{{vault_token}}` and
   `!secret name` are left alone.
   `Authorization: token <key>` is cut when the key has a digit in it.
+  A word after `Authorization:` is a sentence about the header:
+  `Authorization: required for every endpoint` and
+  `authorization: Optional[str]` are stored as written, and so are
+  `Authorization: ${AUTH_TOKEN}`, `token: Bearer ${TOKEN}` and
+  `secret: Basic overview of the plan`; a value with a digit, a sign or a
+  capital inside it is cut.
+  Half a private key block takes the key's own lines and not the text
+  beside it: `Never deploy on Friday` above an `-----END PRIVATE KEY-----`
+  and the sentence after a `-----BEGIN … PRIVATE KEY-----` stay. A run of
+  base64 next to the marker goes unless it reads as a word or a number.
+  Blocks that are never closed are read once: 300 KB of
+  `-----BEGIN PRIVATE KEY-----` or `<private>` with no closer took 12 and
+  30 seconds, in 0.13.0 too.
 - **Recall cuts a long record as it did.** The mechanical note's helper had
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
