@@ -104,8 +104,10 @@ _REFERENCE = _re.compile(
 _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
     r"""(?![\-$\[])([^\s"',;]{4,})""")
+# `Authorization: token <key>` (GitHub, DRF): the word, then a run with a digit in it
 _AUTH_HEADER = _re.compile(
-    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?)(?!bearer\b|basic\b|\[)([^\s"',;]{8,})""")
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:token[ \t]+(?=[^\s"',;]{0,4096}\d))?)"""
+    r"""(?!bearer\b|basic\b|\[)([^\s"',;]{8,})""")
 # "Basic settings" is prose: a credential has a digit, a case change or padding
 _AUTH_SCHEME = _re.compile(
     r"(?i)\b(bearer|basic)(\s+)(?=[A-Za-z0-9._~+/\-]{0,4096}(?-i:\d|[a-z][A-Z]|=))"

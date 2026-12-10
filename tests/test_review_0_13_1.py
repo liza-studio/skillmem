@@ -245,3 +245,24 @@ def test_a_value_that_only_begins_like_a_reference_is_cut(text: str, gone: str):
 
 def test_a_reference_with_a_tail_is_a_value():
     _cut("password=${PREFIX}hunter2hunter", "hunter2hunter")
+
+
+# --------------------------------------------------------------------------- #
+# Authorization: token <key>
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, out", [
+    ("Authorization: token 9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c",
+     "Authorization: token [secret redacted]"),
+    ('curl -H "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b" https://x',
+     'curl -H "Authorization: Token [secret redacted]" https://x'),
+    ("{'Authorization': 'token abc123def456'}", "{'Authorization': 'token [secret redacted]'}"),
+])
+def test_the_token_scheme_of_an_authorization_header_is_cut(text: str, out: str):
+    assert S.scrub(text) == out
+    assert S.scrub(out) == out
+
+
+def test_authorization_token_in_a_sentence_is_kept():
+    text = "Authorization: token required for every call"
+    assert S.scrub(text) == text

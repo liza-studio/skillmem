@@ -52,6 +52,7 @@ already on this line of code, unreleased, since 0.13.0.
   `client_secret: ${CLIENT_SECRET}`, `TOKEN=$GITHUB_TOKEN`,
   `os.environ["API_TOKEN"]`, `process.env.API_KEY`, `{{vault_token}}` and
   `!secret name` are left alone.
+  `Authorization: token <key>` is cut.
 - **Recall cuts a long record as it did.** The mechanical note's helper had
   taken the name of the function `auto-recall` and `tool-recall` cut titles
   and bodies with: their lines came out a character shorter with `…` at the
