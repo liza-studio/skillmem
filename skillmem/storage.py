@@ -110,11 +110,15 @@ _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
     r"""(?![\-$\[])([^\s"',;]{4,})""")
 # `Authorization: required for every endpoint`, `authorization: Optional[str]`:
-# a word written as a word, and after it nothing a credential is written with
-_PLAIN_WORD = _re.compile(r"([^\W\d_]+)(?:[.:!?…]*\Z|(?=[^A-Za-z0-9._~+/=\-]))")
-# `Authorization: token <key>` (GitHub, DRF): the word, then a run with a digit in it
+# the value is a word and nothing else — the end of a sentence after it, or
+# a type's brackets with letters in them. `admin:Pa55w0rd` begins with a word
+# and is not one.
+_PLAIN_WORD = _re.compile(r"([^\W\d_]+)(?:[\[(][A-Za-z\[\]()|.]*)?[.:!?…]*\Z")
+# `Authorization: token <key>` (GitHub, DRF), `Authorization: Basic user:pass`:
+# the scheme's word, then a run with a digit in it
 _AUTH_HEADER = _re.compile(
-    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:token[ \t]+(?=[^\s"',;]{0,4096}\d))?)"""
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?"""
+    r"""(?:(?:token|bearer|basic)[ \t]+(?=[^\s"',;]{0,4096}\d))?)"""
     r"""(?!bearer\b|basic\b|\[)([^\s"',;]{8,})""")
 # "Basic settings" is prose: a credential has a digit, a case change or padding
 _AUTH_SCHEME = _re.compile(
@@ -973,8 +977,8 @@ def scrub(text: str) -> str:
 
 
 def _plain_word(value: str) -> bool:
-    """`required`, `Optional[str]`, `обязателен`: a word, not a credential —
-    that has a digit, a sign or a capital inside."""
+    """`required`, `Optional[str]`, `обязателен.`: the whole value is a word,
+    not a credential — that has a digit, a sign or a capital inside."""
     word = _PLAIN_WORD.match(value)
     return word is not None and (word[1].islower() or word[1].istitle() or word[1].isupper())
 

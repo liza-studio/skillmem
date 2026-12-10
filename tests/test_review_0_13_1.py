@@ -463,3 +463,36 @@ def test_the_filter_of_0_13_reads_blocks_as_it_did(text: str):
     was = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
                  "[private-key redacted]", was, flags=re.S)
     assert S._scrub_0_13(text) == was
+
+
+# --------------------------------------------------------------------------- #
+# round 4. After `Authorization:` a word is the whole value, not its beginning
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, gone", [
+    ("Authorization: admin:Pa55w0rd", "Pa55w0rd"),
+    ("Authorization: abcdefgh!9", "abcdefgh!9"),
+    ("Authorization: abcdefgh:1234", "abcdefgh:1234"),
+    ("Authorization: abcdefgh#1234567890", "1234567890"),
+    ("Authorization: abcdefgh@example", "abcdefgh@example"),
+    ("Authorization: Basic admin:Pa55w0rd", "Pa55w0rd"),
+    ('{"Authorization": "Basic admin:Pa55w0rd"}', "Pa55w0rd"),
+    ("Authorization: Bearer abcdefgh!9", "abcdefgh!9"),
+])
+def test_a_value_that_only_begins_with_a_word_is_cut(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text", [
+    "Authorization: required, see the docs",
+    "Authorization: required; nothing else",
+    "Authorization: обязателен.",
+    "Authorization: Required!",
+    "authorization: Optional[str]",
+    "authorization: Dict[str, str]",
+    "Authorization: Bearer {token}",
+    "Authorization: Basic authentication is what the old endpoint takes",
+    "Authorization: Bearer tokens expire in 30 minutes",
+])
+def test_a_whole_word_after_authorization_is_kept(text: str):
+    assert S.scrub(text) == text
