@@ -295,3 +295,121 @@ def test_a_card_is_decided_by_luhn_and_its_first_digits():
     assert S.scrub(f"n {wrong}") == f"n {wrong}"                 # fails Luhn
     not_a_card = _card_number("111111111111111")                 # passes Luhn, starts with 1
     assert S.scrub(f"n {not_a_card}") == f"n {not_a_card}"
+
+
+# --------------------------------------------------------------------------- #
+# H6: the recap's text is filtered on its way to the model, to disk and back
+# --------------------------------------------------------------------------- #
+
+import json                                              # noqa: E402
+import os                                                # noqa: E402
+import sys                                               # noqa: E402
+from types import SimpleNamespace                        # noqa: E402
+
+from click.testing import CliRunner                      # noqa: E402
+
+from skillmem import hooks as H                          # noqa: E402
+from skillmem.cli import main as cli_main                # noqa: E402
+
+SID = "abcd1234-ffff-0000-1111-222233334444"
+SECRETS = ["AKIAIOSFODNN7EXAMPLE", _GH, "sk-" + "abcdefghij0123456789ABCD",
+           "hunter2hunter", "p4ssw0rdp4ss"]
+LEAK = (f"aws {SECRETS[0]} github {SECRETS[1]} key {SECRETS[2]} "
+        f"DB_PASSWORD={SECRETS[3]} postgres://app:{SECRETS[4]}@db/x")
+
+
+@pytest.fixture
+def recap_env(home: Path, monkeypatch, tmp_path: Path) -> dict:
+    monkeypatch.setenv("SKILLMEM_HOOK_LOG", str(tmp_path / "hooks.log"))
+    monkeypatch.setenv("SKILLMEM_DB", str(home / "memory.db"))
+    monkeypatch.delenv("SKILLMEM_NO_RECAP", raising=False)
+    monkeypatch.delenv(H.RECAP_CHILD_ENV, raising=False)
+    _conn(home).close()
+    proj = tmp_path / "projects" / "-Users-someone"
+    proj.mkdir(parents=True)
+    transcript = proj / "sess.jsonl"
+    transcript.write_text("\n".join(
+        json.dumps({"type": "user", "message": {"content": [
+            {"type": "text", "text": f"turn {i}: we deploy with {LEAK}"}]}})
+        for i in range(25)) + "\n", encoding="utf-8")
+    return {"session_id": SID, "transcript_path": str(transcript),
+            "db": home / "memory.db", "log": tmp_path / "hooks.log", "memory": proj / "memory"}
+
+
+def _hook(env: dict, name: str, **more) -> str:
+    payload = {"session_id": env["session_id"], "transcript_path": env["transcript_path"], **more}
+    result = CliRunner().invoke(cli_main, ["--db", str(env["db"]), "hook", name],
+                                input=json.dumps(payload), catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def _events(env: dict) -> list[dict]:
+    log = env["log"]
+    return [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def _fake_model(monkeypatch, answer: str) -> list[dict]:
+    calls: list[dict] = []
+    monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
+
+    def run(argv, **kw):
+        calls.append({"argv": list(argv), **kw})
+        return SimpleNamespace(stdout=answer.encode("utf-8"), returncode=0, stderr=b"")
+
+    monkeypatch.setattr(H.subprocess, "run", run)
+    return calls
+
+
+def test_a_secret_in_the_transcript_reaches_no_model_no_note_and_no_next_session(
+        recap_env, monkeypatch):
+    # a model that repeats what it was shown, and what it was not
+    calls = _fake_model(monkeypatch, "## DONE\nDeployed. " + LEAK + "\n" + "x" * 120)
+    _hook(recap_env, "session-recap", hook_event_name="Stop")
+    assert len(calls) == 1, _events(recap_env)
+    sent = calls[0]["input"].decode("utf-8")
+    assert "we deploy with" in sent
+    notes = list(recap_env["memory"].glob("session-*.md"))
+    assert len(notes) == 1, _events(recap_env)
+    note = notes[0].read_text(encoding="utf-8")
+    shown = _hook(recap_env, "session-history")
+    assert "Deployed." in note and "Deployed." in shown
+    for secret in SECRETS:
+        assert secret not in sent, "sent to the model"
+        assert secret not in note, "written to the note"
+        assert secret not in shown, "shown to the next session"
+    conn = S.connect(recap_env["db"])
+    stored = S.get(conn, notes[0].stem)
+    assert stored is not None and not any(s in S.load_body(stored) for s in SECRETS)
+    # the note's own lines are not what the filter is for
+    assert f"source_session: {SID}" in note and "transcript_bytes: " in note
+
+
+def test_session_history_filters_a_note_written_before_and_leaves_the_file(recap_env):
+    recap_env["memory"].mkdir()
+    old = recap_env["memory"] / "session-2026-11-01-abcd1234ffff.md"
+    raw = f"---\nname: {old.stem}\n---\n\n## DONE\nold recap, {LEAK}\n"
+    old.write_text(raw, encoding="utf-8")
+    shown = _hook(recap_env, "session-history")
+    assert "old recap" in shown
+    assert not any(secret in shown for secret in SECRETS)
+    assert old.read_text(encoding="utf-8") == raw
+
+
+def test_a_secret_across_the_edge_of_the_window_leaves_no_tail(recap_env, monkeypatch):
+    """The window is the transcript's last bytes: its first byte can fall
+    inside a secret, whose name is then outside and whose value is inside."""
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    secret = "Zq9" * 20                               # 60 characters, no spaces
+    tail = "user: " + "и так далее " * 40
+    for cut in (5, 30, 55):                           # the edge at three places in the value
+        text = "x" * 9000 + " DB_PASSWORD=" + secret + " " + tail
+        monkeypatch.setattr(H, "_filter_transcript", lambda _p, text=text: text)
+        monkeypatch.setattr(H, "RECAP_MAX_TRANSCRIPT",
+                            len((secret[cut:] + " " + tail).encode("utf-8")))
+        monkeypatch.setattr(H, "RECAP_MIN_INTERVAL", 0)
+        _hook(recap_env, "session-recap", hook_event_name="Stop")
+        sent = calls[-1]["input"].decode("utf-8")
+        assert "и так далее" in sent
+        assert secret[-20:] not in sent, f"the tail of the value was sent (cut at {cut})"
+    assert len(calls) == 3, _events(recap_env)

@@ -1758,6 +1758,8 @@ def session_history() -> None:
             continue
         # Strip yaml frontmatter (---...---) and blank lines.
         body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)
+        # a note written before 0.13.1 is on disk as the model wrote it
+        body = S.scrub(body)
         body = "\n".join(l for l in body.splitlines() if l.strip())[:600]
         if body:
             sections += f"\n\n### [{f.stem}] origin=derived\n{body}…"
@@ -1839,6 +1841,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 RECAP_MODEL = os.environ.get("SKILLMEM_RECAP_MODEL", "claude-haiku-4-5-20251001")
 RECAP_TIMEOUT = _env_int("SKILLMEM_RECAP_TIMEOUT", 85, 5, 600)
 RECAP_MAX_TRANSCRIPT = 51_200  # last 50KB of filtered text
+RECAP_SCRUB_MARGIN = 4_096     # see _recap: longer than a secret, a private key included
 # Stop fires after every assistant turn: at most one model call per session
 # per interval, and one note per session per day.
 RECAP_MIN_INTERVAL = _env_int("SKILLMEM_RECAP_MIN_INTERVAL", 600, 0, 86_400)
@@ -1988,7 +1991,9 @@ def _publish_note(outfile: Path, basis: int, text: str,
             return f"skip:stale basis={basis} < written={written}"
         tmp = outfile.with_name(outfile.name + f".tmp-{os.getpid()}")
         try:
-            tmp.write_text(text, encoding="utf-8")
+            # a model's summary of a transcript: what the transcript quoted
+            # (a key, a password, an address) is not written down
+            tmp.write_text(S.scrub(text), encoding="utf-8")
             os.replace(tmp, outfile)
         except OSError as exc:
             try:
@@ -2291,7 +2296,11 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     if not filtered.strip():
         return "skip:no-text"
     cap = RECAP_MAX_TRANSCRIPT_FINAL if is_session_end else RECAP_MAX_TRANSCRIPT
-    payload = filtered.encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+    # Filtered before it leaves the machine. A little more than the window is
+    # filtered and then cut, so a secret lying across the window's edge is
+    # seen whole and does not leave its tail.
+    payload = S.scrub(filtered.encode("utf-8")[-(cap + RECAP_SCRUB_MARGIN):].decode(
+        "utf-8", errors="replace")).encode("utf-8")[-cap:].decode("utf-8", errors="replace")
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
