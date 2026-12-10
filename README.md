@@ -345,9 +345,13 @@ values, the password in `scheme://user:password@host`, and the value after a nam
 battery staple` is stored as written (0.13.0 cut its first word), because a sentence after the
 name — `password: always from the vault`, `Пароль: никогда — только файлом` — is the owner's own
 rule and is not cut. Also not caught: a value shorter than six characters (`DB_PASSWORD=p4ss`),
-a `Bearer` or `Basic` credential or an `Authorization:` value made of letters of one case only,
-all but the first word of a quoted value with spaces in it, and a value written as a YAML block.
-Personal data (e-mail addresses, phone numbers, amounts) is not cut either.
+a `Bearer` or `Basic` credential or an `Authorization:` value that is one plain word (letters
+only, all lower case, all capitals or with a capital first), `Authorization: Basic user:password`
+with no digit in it, all but the first word of a quoted value with spaces in it, and a value
+written as a YAML block. Of a private key block cut in half, a last or first line of a few
+characters that reads as a word or a number is left, and so is a line of several pieces of
+unequal width shorter than twelve characters each.
+Personal data (e-mail addresses, phone numbers, card numbers, amounts) is not cut either.
 Do not paste a secret into a record; wrap what must not be stored in `<private>…</private>`.
 
 ### What `verify` checks

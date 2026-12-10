@@ -66,11 +66,19 @@ since 0.13.0.
   `authorization: Optional[str]` are stored as written, and so are
   `Authorization: ${AUTH_TOKEN}`, `token: Bearer ${TOKEN}` and
   `secret: Basic overview of the plan`; a value with a digit, a sign or a
-  capital inside it is cut.
+  capital inside it is cut. The word has to be the whole value:
+  `Authorization: admin:Pa55w0rd` and `Authorization: abcdefgh!9` begin
+  with a word and are cut, and so is `Authorization: Basic admin:Pa55w0rd`
+  — after `Basic`, `Bearer` or `token` a run with a digit in it goes.
   Half a private key block takes the key's own lines and not the text
   beside it: `Never deploy on Friday` above an `-----END PRIVATE KEY-----`
-  and the sentence after a `-----BEGIN … PRIVATE KEY-----` stay. A run of
-  base64 next to the marker goes unless it reads as a word or a number.
+  stays. It is read by the line: a line of one run of base64 is the key's
+  unless it reads as a word or a number, and a word between two lines of
+  the key goes with them; a key written in groups of one width is the
+  key's; from a line of prose only a run of twelve characters or more next
+  to the marker goes. A marker with no line of a key beside it — `The key
+  starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/` — is
+  a sentence about keys and is stored as written.
   Blocks that are never closed are read once: 300 KB of
   `-----BEGIN PRIVATE KEY-----` or `<private>` with no closer took 12 and
   30 seconds, in 0.13.0 too.
