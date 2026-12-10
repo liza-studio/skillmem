@@ -1927,6 +1927,9 @@ RECAP_NO_HOOKS_SETTINGS = '{"disableAllHooks": true}\n'
 # and gives less input than Stop's.
 RECAP_TIMEOUT_FINAL = _env_int("SKILLMEM_RECAP_TIMEOUT_FINAL", min(RECAP_TIMEOUT, 45), 5, 600)
 RECAP_MAX_TRANSCRIPT_FINAL = 20_480
+# a final recap that found every slot busy waits for one while at least this
+# many seconds would be left for the model's answer
+RECAP_FINAL_MIN_CALL = 20
 # Inside a hook the model's answer has to leave time for what follows it, or
 # the watchdog ends a recap whose answer had arrived: the wait for the note's
 # lock (up to 5s), the write, and the index, which waits for a busy database
@@ -2394,10 +2397,22 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
         return "skip:debounce"
 
     slot = _acquire_recap_slot()
-    if slot is None and not force:
+    if slot is None and is_session_end:
+        # The final recap keeps to the limit too: many sessions closed at once
+        # each started a `claude -p`. It waits for a slot while a model call
+        # would still fit in what is left of the hook's time.
+        patience = 10.0
+        if answer_by is not None and _event is not None:
+            patience = (answer_by - (time.monotonic() - _event["started"])
+                        - RECAP_FINAL_MIN_CALL)
+        until = time.monotonic() + patience
+        while slot is None and time.monotonic() < until:
+            time.sleep(0.25)
+            slot = _acquire_recap_slot()
+    if slot is None and (is_session_end or not force):
         _release(session_lock)
         return "skip:busy"
-    if slot is None:     # the final recap is not dropped for a busy slot
+    if slot is None:     # asked for by hand: the owner's call is not dropped
         _note("final-runs-without-slot")
     # the attempt, not the success: a failing model gets no call per turn
     try:

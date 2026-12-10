@@ -794,3 +794,67 @@ def test_an_import_does_not_hold_the_write_lock_for_the_whole_directory(home, tm
     assert during >= 3, f"only {during} notes were indexed while the import ran"
     have = {r[0] for r in S.connect(db).execute("SELECT slug FROM memory_items")}
     assert len(have) == 3000 + len(indexed) and set(indexed) <= have
+
+
+# --------------------------------------------------------------------------- #
+# step 6a: the final recap keeps to the limit on parallel model calls
+# --------------------------------------------------------------------------- #
+
+import threading                                         # noqa: E402
+
+
+def _take_every_slot() -> list:
+    d = H._state_dir() / "recap-slots"
+    d.mkdir(parents=True, exist_ok=True)
+    held = [H._try_lock(d / f"slot{i}.lock") for i in range(H.RECAP_MAX_PARALLEL)]
+    assert all(held)
+    return held
+
+
+def test_the_final_recap_calls_no_model_when_every_slot_is_busy(recap_env, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)      # no time to wait in
+    held = _take_every_slot()
+    try:
+        _hook(recap_env, "session-recap", hook_event_name="SessionEnd")
+    finally:
+        for lock in held:
+            H._release(lock)
+    assert calls == [], "a model call beyond the limit"
+    (ev,) = _events(recap_env)
+    assert (ev["status"], ev["reason"]) == ("skip", "skip:busy")
+    assert "final-runs-without-slot" not in ev.get("notes", [])
+    _hook(recap_env, "session-recap", hook_event_name="SessionEnd")     # a slot is free now
+    assert len(calls) == 1 and _events(recap_env)[-1]["status"] == "ok"
+
+
+def test_the_final_recap_waits_for_a_slot_while_there_is_time(recap_env, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    held = _take_every_slot()
+    timer = threading.Timer(0.7, lambda: H._release(held[0]))
+    timer.start()
+    try:
+        _hook(recap_env, "session-recap", hook_event_name="SessionEnd")
+    finally:
+        timer.cancel()
+        for lock in held:
+            H._release(lock)
+    assert len(calls) == 1
+    (ev,) = _events(recap_env)
+    assert ev["status"] == "ok" and ev["ms"] >= 600
+    # the wait came out of the model's time
+    assert calls[0]["timeout"] <= H.RECAP_HOOK_LIMIT["SessionEnd"] - H.RECAP_WATCHDOG_MARGIN \
+        - H.RECAP_RESERVE
+
+
+def test_a_recap_asked_for_by_hand_is_not_dropped_for_a_busy_slot(recap_env, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    held = _take_every_slot()
+    try:
+        problem = H.run_recap({"session_id": recap_env["session_id"],
+                               "transcript_path": recap_env["transcript_path"],
+                               "hook_event_name": "Manual", "force": True})
+    finally:
+        for lock in held:
+            H._release(lock)
+    assert problem == "" and len(calls) == 1

@@ -410,18 +410,20 @@ def test_session_recap_never_overwrites_a_fresher_note(
     assert "FINAL" in note.read_text(encoding="utf-8")
 
 
-def test_session_end_recap_runs_even_with_no_free_slot(
+def test_session_end_recap_keeps_to_the_slot_limit_too(
     db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Dropping the final recap on a busy slot loses the closing turns for good."""
+    """Through 0.13.0 the final recap ran without a slot, so as not to lose the
+    closing turns; many sessions closed at once then each started a model.
+    It waits for a slot while there is time, and does not call without one."""
     proj, payload = _recap_fixture(tmp_path)
     from skillmem import hooks as H
     monkeypatch.setattr(H, "_acquire_recap_slot", lambda: None)
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)      # no time to wait in
     calls = _fake_claude(monkeypatch, stdout=b"## DONE\n" + b"x" * 120, rc=0)
     _hook(db, "session-recap", payload)                      # Stop: skipped
-    assert calls == []
     _hook(db, "session-recap", {**payload, "hook_event_name": "SessionEnd"})
-    assert len(calls) == 1
+    assert calls == []
 
 
 def test_fallback_drops_hygiene_but_never_safety(
