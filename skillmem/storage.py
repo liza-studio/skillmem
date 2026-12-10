@@ -1044,6 +1044,12 @@ def _key_run(run: str) -> bool:
                 or run.isalpha() and (run.islower() or run.istitle()))
 
 
+def _key_group(run: str) -> bool:
+    """One of a line's groups that no note has: `vQIB`, `9w0B`. `COPY` and
+    `ASAP` a note has."""
+    return _key_run(run) and not (run.isalpha() and run.isupper())
+
+
 def _pem_lines(text: str, start: int, end: int) -> list[list[tuple[int, int]]]:
     """``text[start:end]``, which is base64, spaces and line ends, as lines
     of runs."""
@@ -1074,12 +1080,15 @@ def _pem_line(text: str, runs: list[tuple[int, int]], mixed: bool, forward: bool
         width = len(words[0])
         if width >= 4 and all(len(w) == width for w in words[:-1]) and len(words[-1]) <= width:
             # groups that all read as words may stand between two such lines
-            return (len(words) if any(_key_run(w) for w in words) else 0), True
+            return (len(words) if any(_key_group(w) for w in words) else 0), True
     taken = 0
-    for word in (words if forward else reversed(words)):
-        if len(word) < 12 or not _key_run(word):
+    for count, word in enumerate(words if forward else reversed(words), 1):
+        if not _key_run(word):
             break
-        taken += 1
+        if len(word) >= 12:
+            taken = count
+        elif mixed:             # with nothing else on the line, a short piece
+            break               # before a long one is the key's too
     return taken, False
 
 
@@ -1090,6 +1099,8 @@ def _scrub_half_pem(text: str) -> str:
     out, at, floor = [], 0, 0
     for m in _PEM_HALF.finditer(text):
         start, end = m.span()
+        if start < at:              # a marker inside what was just cut
+            continue
         forward = m[0].startswith("-----BEGIN")
         if forward:
             first = _PEM_GAP.match(text, end).end()  # type: ignore[union-attr]
@@ -1106,7 +1117,12 @@ def _scrub_half_pem(text: str) -> str:
             edge = first > floor
         floor = end
         lines = _pem_lines(text, first, last)
-        reach = None
+        # Lines that read as words go with the key only between two of its
+        # lines. Before its first line they are a note's and stay, the marker
+        # with them — but for one before an END: a key's last line is short
+        # and may read as a word, its first never does.
+        reach = near = None
+        words = 0 if forward else -1
         for index in (range(len(lines)) if forward else reversed(range(len(lines)))):
             runs, mixed = lines[index], False
             if edge and index == (len(lines) - 1 if forward else 0):
@@ -1116,20 +1132,22 @@ def _scrub_half_pem(text: str) -> str:
                 # (`build_id9`), make it a line of prose
                 beyond = text[last] if forward else text[first - 1]
                 touching = bool(runs) and (runs[-1][1] == last if forward else runs[0][0] == first)
-                mixed = not touching or beyond.isalnum() or beyond in "_-"
+                mixed = not touching or beyond.isalnum() or beyond in "_-["
             taken, further = _pem_line(text, runs, mixed, forward)
             if taken:
                 reach = runs[taken - 1][1] if forward else runs[len(runs) - taken][0]
+                if near is None:
+                    near = (start if forward else end) if words <= 0 else (
+                        runs[0][0] if forward else runs[-1][1])
+            elif runs and near is None:
+                words += 1
             if not further:
                 break
-        if reach is None:
+        if reach is None or near is None:
             continue
-        if forward:
-            end = reach
-        else:
-            start = reach
+        start, end = (near, reach) if forward else (reach, near)
         out += [text[at:start], "[private-key redacted]"]
-        at = end
+        at, floor = end, max(end, floor)
     return "".join(out) + text[at:] if out else text
 
 

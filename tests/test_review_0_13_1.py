@@ -683,6 +683,8 @@ def test_markup_around_a_credential_does_not_keep_it(text: str, gone: str):
     lambda n: "Authorization: required** " * (n // 26),
     lambda n: "a-" * (n // 2) + "token=abcdef",
     lambda n: "token-" * (n // 6),
+    lambda n: "-----BEGIN PRIVATE KEY-----\n" + "Never\n" * (n // 6) + "q8Zk1yT2",
+    lambda n: "q8Zk1yT2\n" + "share\n" * (n // 6) + "-----END PRIVATE KEY-----",
 ])
 def test_scrub_time_is_linear_on_dots_brackets_and_colons(make):
     """`Authorization: x(` and 8000 dots took 0.2 s and four times that for
@@ -701,3 +703,67 @@ def test_scrub_time_is_linear_on_dots_brackets_and_colons(make):
     half, whole = best(150_000), best(300_000)
     assert whole < 2.0, f"{whole:.2f}s"
     assert whole < max(0.2, half * 3.2), (half, whole)
+
+
+# --------------------------------------------------------------------------- #
+# round 5. Beside half a PEM block, the lines of a note are not the key's
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, kept, gone", [
+    # words go only between two lines of the key, not before its first
+    (f"{_B}\nNever\nshare\nq8Zk1yT2", ["Never\nshare\n"], ["q8Zk1yT2"]),
+    (f"{_B}\nNever\nshare\n{_BODY}\nabcd\n{_BODY}\nrest.", ["Never\nshare\n", "rest."],
+     [_BODY, "abcd"]),
+    (f"q8Zk1yT2\nNever\nshare\n{_E}", ["\nNever\nshare\n"], ["q8Zk1yT2"]),
+    # the one short last line of a key, which may read as a word, still goes
+    (f"note\n{_BODY}\nBgkq\n{_E}\nafter", ["note\n", "\nafter"], [_BODY, "Bgkq", "PRIVATE KEY"]),
+    # the lines of the key folded into one: a short piece next to the marker
+    (f"hkiG9w0BAQEF {_BODY} {_BODY} q8Zk1yT2 {_E}", [], [_BODY, "q8Zk1yT2", "hkiG9w0BAQEF"]),
+    (f"{_B} q8Zk1yT2 {_BODY} {_BODY}", [], [_BODY, "q8Zk1yT2"]),
+])
+def test_words_before_the_first_line_of_a_key_are_left(text, kept, gone):
+    out = S.scrub(text)
+    for part in kept:
+        assert part in out, out
+    for part in gone:
+        assert part not in out, out
+    assert "[private-key redacted]" in out
+    assert S.scrub(out) == out, "not idempotent"
+
+
+@pytest.mark.parametrize("text", [
+    f"{_B}\nOnly COPY",
+    f"{_B}\nOnly COPY\nthe file",
+    f"Call MIKE ASAP\n{_E}",
+    f"{_B}\nNever\nshare\nit",
+    f"{_B}\nKeep your pwd=[secret redacted]",
+    f"{_B}\nq8Zk1yT2 AQEF hkiG"[:len(_B) + 1] + "Keep your keys safe",
+])
+def test_lines_of_a_note_beside_a_pem_marker_are_left(text: str):
+    assert S.scrub(text) == text
+
+
+def test_a_marker_inside_what_was_cut_brings_nothing_back():
+    text = f"{_B}\nProc-Type: {_B} q8Zk1yT2: note\nQUJD"
+    out = S.scrub(text)
+    assert out == "[private-key redacted]"
+    assert S.scrub(out) == out
+
+
+def test_scrub_twice_is_scrub_once_on_random_lines():
+    import random
+    rnd = random.Random(5)
+    pieces = [_B, _E, "-----BEGIN RSA PRIVATE KEY-----", "\n", "\r\n", "\\n", " ", "\t", _BODY,
+              "QUJD", "abcd", "hello", "Never deploy", "q8Zk1yT2", "+79161234567", "build_id9",
+              "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,ABCD", "Authorization: ",
+              "Bearer ", "Basic ", "token: ", "password: ", "pwd=", "admin:Pa55w0rd", "required",
+              "Optional[str]", ".", ",", '"', "=", "\\", "Пароль: никогда", "Secret123", "**", "`",
+              "(", ")", "[private-key redacted]", "[secret redacted]", "<private>", "</private>",
+              "45bf766", "12345"]
+    bad = []
+    for _ in range(30_000):
+        text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 14)))
+        once = S.scrub(text)
+        if S.scrub(once) != once:
+            bad.append((text, once, S.scrub(once)))
+    assert not bad, (len(bad), bad[:3])
