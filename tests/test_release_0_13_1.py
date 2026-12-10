@@ -704,9 +704,11 @@ def test_files_and_the_owner_at_a_terminal_name_records_as_before(home):
     S.upsert(conn, S.MemoryItem(slug="правило-из-файла", kind="note", title="t", body="b"),
              surface="migrate")
     assert S.get(conn, "Заметка владельца") and S.get(conn, "правило-из-файла")
+    S.upsert(conn, S.MemoryItem(slug="team/rule", kind="note", title="t", body="b"),
+             surface="http", check_conflicts=False)       # addressable there since 0.11.3
     with pytest.raises(ValueError, match="invalid slug"):
         S.upsert(conn, S.MemoryItem(slug="Плохой", kind="note", title="t", body="b"),
-                 surface="http", check_conflicts=False)
+                 surface="mcp", check_conflicts=False)
 
 
 # --------------------------------------------------------------------------- #

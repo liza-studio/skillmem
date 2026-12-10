@@ -1485,7 +1485,7 @@ SURFACES: dict[str, dict[str, Any]] = {
     "mcp":     {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
                 "agents": True, "new_slug": True},
     "http":    {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
-                "agents": True, "new_slug": True},
+                "agents": True},
     "dump":    {"names": _META | _RESTORED, "restores": True},
     "note":    {"names": _META | {"strength"}},
     "migrate": {"names": {"kind", "source_session"}},
@@ -1496,9 +1496,10 @@ SURFACES: dict[str, dict[str, Any]] = {
 
 
 
-# What an agent may name a NEW record. The rows that are there keep their
-# slugs (read, updated, reinforced as before), and so do files the owner's
-# memory directory is imported from, whose names are not the agent's to pick.
+# What an agent may name a NEW record over MCP. The rows that are there keep
+# their slugs (read, updated, reinforced as before), and so do files the
+# owner's memory directory is imported from, whose names are not the agent's
+# to pick. HTTP keeps the slugs it has always taken (`a/b` is addressable there).
 _NEW_SLUG = _re.compile(r"[a-z0-9]+(?:(?:[_-]+|\.)[a-z0-9]+)*\Z")
 NEW_SLUG_MAX = 120
 
