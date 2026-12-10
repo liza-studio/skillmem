@@ -102,7 +102,7 @@ _AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
 # password made of plain words is not told from a sentence and passes too:
 # the owner's decision, 0.13.1 — his rules are not to be cut.
 _PROSE_WORD = _re.compile(r"([^\W\d_]+)[.:!?…]*\Z")
-_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«]?[^\W\d_]")
+_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«*`_~\[]{0,3}[^\W\d_]")
 # where the secret is kept, not the secret: ${VAR}, $VAR, $(cmd), {{ var }},
 # os.environ[…], os.getenv(…), process.env.X, !secret name
 _REFERENCE = _re.compile(
@@ -113,11 +113,19 @@ _REFERENCE = _re.compile(
 _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
     r"""(?![\-$\[])([^\s"',;]{4,})""")
-# `Authorization: required for every endpoint`, `authorization: Optional[str]`:
-# the value is a word and nothing else — the end of a sentence after it, or
-# a type's brackets with letters in them. `admin:Pa55w0rd` begins with a word
-# and is not one.
-_PLAIN_WORD = _re.compile(r"([^\W\d_]+)(?:[\[(][A-Za-z\[\]()|.]*)?[.:!?…]*\Z")
+# `Authorization: required for every endpoint`, `authorization: Optional[str]`,
+# `**Authorization: required**`: the value is a word and nothing else — the end
+# of a sentence or of the markup after it, or brackets with names in them.
+# `admin:Pa55w0rd` begins with a word and is not one. Read by the character
+# (see _plain_word): no sign stands in two places of a pattern.
+_WORD_HEAD = _re.compile(r"[^\W\d_]+")
+_CALL_DIGITS = _re.compile(r"\d+(?=\()")            # `base64(login:password)`
+_BEFORE_WORD, _AFTER_WORD = "*`_~«([", frozenset(".:!?…*`_~»")
+_IN_BRACKETS = frozenset("_|.:-")
+# `Authorization: password="…"`: what follows the header is a name of its own
+_MARK_HEAD = _re.compile(r"\[[a-z\-]{1,20}\Z")       # `[secret` of `[secret redacted]`
+_NAMED_TAIL = _re.compile(
+    r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token)\s*[:=]\Z")
 # `Authorization: token <key>` (GitHub, DRF), `Authorization: Basic user:pass`:
 # the scheme's word, then a run with a digit in it
 _AUTH_HEADER = _re.compile(
@@ -970,11 +978,15 @@ class MemoryItem:
 def scrub(text: str) -> str:
     """What is stored, and what a hook passes on, in place of ``text``."""
     text = _scrub_blocks_0_13(text)
+    # What 0.13.0 cut is cut, and first: a wider rule after this one may read
+    # a name as a piece of another value (`x_secret: a»_«TOKEN="…"`) and
+    # leave what stood after it.
+    text = _scrub_named(text, _SECRET_ASSIGN, scheme=False)
     if "PRIVATE KEY-----" in text:     # what is left is half a block
         text = _scrub_half_pem(text)
     text = _TOKEN_PREFIX.sub("[api-key redacted]", text)
     text = _URL_PASSWORD.sub(r"\1:[secret redacted]@", text)
-    text = _AUTH_HEADER.sub(_auth_value, text)
+    text = _scrub_auth(text)
     text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
     text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
     return _scrub_assign(text)
@@ -983,16 +995,46 @@ def scrub(text: str) -> str:
 def _plain_word(value: str) -> bool:
     """`required`, `Optional[str]`, `обязателен.`: the whole value is a word,
     not a credential — that has a digit, a sign or a capital inside."""
-    word = _PLAIN_WORD.match(value)
-    return word is not None and (word[1].islower() or word[1].istitle() or word[1].isupper())
+    at = len(value) - len(value.lstrip(_BEFORE_WORD))
+    depth = value.count("(", 0, at) + value.count("[", 0, at)
+    head = _WORD_HEAD.match(value, at)
+    if head is None or not (head[0].islower() or head[0].istitle() or head[0].isupper()):
+        return False
+    call = _CALL_DIGITS.match(value, head.end())
+    for char in value[call.end() if call else head.end():]:
+        if char in "[(":
+            depth += 1
+        elif char in "])":
+            depth = max(depth - 1, 0)
+        elif not (char in _AFTER_WORD or depth and (char.isalpha() or char in _IN_BRACKETS)):
+            return False
+    return True
+
+
+def _scrub_auth(text: str) -> str:
+    out, at, pos = [], 0, 0
+    while (m := _AUTH_HEADER.search(text, pos)) is not None:
+        new = _auth_value(m)
+        if new == m[0]:
+            pos = m.start(2)        # a value that is kept may begin a header itself
+            continue
+        out += [text[at:m.start()], new]
+        at = pos = m.end()
+    return "".join(out) + text[at:] if out else text
 
 
 def _auth_value(m: _re.Match[str]) -> str:
     """What follows `Authorization:` goes, unless it is a word of a sentence
     about the header or a reference to where the credential is kept."""
-    if _REFERENCE.match(m[2]) or _plain_word(m[2]):
+    value = m[2]
+    mark = _MARK_HEAD.search(value, max(0, len(value) - 24))
+    if mark and m.string.startswith(" redacted]", m.end()):
+        value = value[:mark.start()]    # it ends where a value was cut before
+    if not value or _REFERENCE.match(value) or _plain_word(value):
         return m[0]
-    return m[1] + "[secret redacted]"
+    if _NAMED_TAIL.search(value, max(0, len(value) - 16)):
+        return m[0]                 # the value is past it: the rule of names takes it
+    return m[1] + ("" if mark else "[secret redacted]") + m[2][len(value):]
 
 
 def _key_run(run: str) -> bool:
@@ -1092,16 +1134,25 @@ def _scrub_half_pem(text: str) -> str:
 
 
 def _scrub_assign(text: str) -> str:
-    """``name = value`` for a name that is a secret's: the value goes, the
-    name, the separator and the quotes stay. Every name 0.13.0 knew is among
-    these, so its own rule is not run before this one: it took the scheme's
-    word in ``token: Bearer <key>`` for the value and left the key."""
-    out, at = [], 0
-    for m in _SECRET_ASSIGN_WIDE.finditer(text):
-        if m.start() < at:          # inside what was just cut
-            continue
+    """``name = value`` for a name that is a secret's, as the environment
+    and the config files write them."""
+    return _scrub_named(text, _SECRET_ASSIGN_WIDE)
+
+
+def _scrub_named(text: str, pattern: _re.Pattern[str], scheme: bool = True) -> str:
+    """The value goes; the name, the separator and the quotes stay. Not the
+    scheme's word in ``token: Bearer <key>``, which 0.13.0 took for the value
+    and left the key: the key after it goes (``scheme``), or the name is left
+    to a later rule. Not a sentence and not a reference."""
+    out, at, pos = [], 0, 0
+    while (m := pattern.search(text, pos)) is not None:
+        # the search goes on after what was read, and after what was cut: a
+        # name inside a cut is not read as a name, nor is what follows it lost
+        pos = max(m.end(), pos + 1)
         start, end = m.span(4)
         if _SCHEME_WORD.match(m[4]):
+            if not scheme:
+                continue
             after = _AFTER_SCHEME.match(text, end)
             if after and after[1].startswith("["):
                 continue            # already cut, by the scheme's own rule
@@ -1112,8 +1163,12 @@ def _scrub_assign(text: str) -> str:
                 start, end = after.span(1)
         if start == m.start(4) and (_REFERENCE.match(m[4]) or _is_prose(m, text)):
             continue
+        if (_MARK_HEAD.search(text, max(start, end - 24), end)
+                and text.startswith(" redacted]", end)):
+            end += len(" redacted]")    # the run ends in a cut made before: one mark
         out += [text[at:start], "[secret redacted]"]
         at = end
+        pos = max(pos, at)
     return "".join(out) + text[at:] if out else text
 
 

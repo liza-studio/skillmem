@@ -567,3 +567,137 @@ def test_half_a_pem_block_of_300_kb_is_read_once():
         started = time.monotonic()
         S.scrub(text)
         assert time.monotonic() - started < 2.0, text[:60]
+
+
+# --------------------------------------------------------------------------- #
+# round 5. The measure the filter is held to, as standing checks:
+# (a) what 0.13.0 cut is cut; (b) the owner's rules are stored as written;
+# and the time stays linear on the lines a hook may be handed
+# --------------------------------------------------------------------------- #
+
+_NAMES = ["password", "passwd", "pwd", "secret", "api_key", "api-key", "apikey", "token",
+          "access_token", "Password", "TOKEN", "db-token", "x_secret", "my.pwd"]
+_SEPS = [":", "=", " = ", ": ", " : ", ":\t", "= "]
+_VALUES = ["hunter2hunter", "abcdef", "Bearer", "Basic", "token", "always", "correct", "aB3!xyz",
+           "sk-abc", "p4ss", "S3cr3t!x", "никогда", "${TOKEN}", "os.environ", "[secret redacted]",
+           "required", "Optional[str]", "x" * 30, "a-b-c-d-e", "(secret)", "hello.", "value:",
+           "abc123def456", "ABCDEF", "Abcdef", "abcdefG"]
+_GLUE = [" ", "\n", ", ", "; ", " from the vault", " horse battery", " abc123def456",
+         ' "abc123def456"', "", "-", "_", ".", "a" * 201, "a" * 199 + "-", "Authorization: ",
+         "Bearer ", "Basic ", "(", ")", "`", "**", "«", "»", "\t"]
+_BEFORE = [" ", "\n", "\t", "(", "`", "«", "**", ", "]
+_AFTER = [" ", "\n", ", ", "; ", ")", "`", "»", "**", ".", " from the vault", " horse battery",
+          " abc123def456", ""]
+
+
+def _random_assignments(seed: int, count: int):
+    import random
+    rnd = random.Random(seed)
+    for _ in range(count):
+        parts: list[str] = []
+        for _ in range(rnd.randint(1, 3)):
+            quote = rnd.choice(["", '"', "'"])
+            parts += [rnd.choice(_GLUE), rnd.choice(_BEFORE) if parts else "", rnd.choice(_NAMES),
+                      rnd.choice(_SEPS), quote, rnd.choice(_VALUES),
+                      rnd.choice([quote, quote, quote, quote, ""]), rnd.choice(_AFTER)]
+        yield "".join(parts)
+
+
+def _left_by_the_new_filter(text: str) -> list[str]:
+    """Values the filter of 0.13.0 replaced and the present one leaves. Not
+    counted: a sentence after `name:` (the owner's decision), a reference to
+    where the secret is kept, the scheme's word in `token: Bearer <key>`."""
+    base, now, left = S._scrub_blocks_0_13(text), S.scrub(text), []
+    for m in S._SECRET_ASSIGN.finditer(base):
+        value = m[4]
+        if value not in now or now.count(value) < text.count(value):
+            continue
+        if S._is_prose(m, base) or S._REFERENCE.match(value) or S._SCHEME_WORD.match(value):
+            continue
+        left.append(value)
+    return left
+
+
+def test_what_0_13_cut_is_cut_on_random_lines():
+    bad = [(text, left) for text in _random_assignments(11, 40_000)
+           if (left := _left_by_the_new_filter(text))]
+    assert not bad, (len(bad), bad[:5])
+
+
+@pytest.mark.parametrize("text, gone", [
+    ('Authorization: password="hunter2hunter"', "hunter2hunter"),
+    ("Authorization: access_token:\thunter2hunter", "hunter2hunter"),
+    ("Authorization: token = 'abc123def456'", "abc123def456"),
+    ("a" * 150 + "-token=abcdef", "abcdef"),
+    ("a" * 200 + "-token=abcdef", "abcdef"),
+    ("a" * 201 + "-token=abcdef", "abcdef"),
+    ("a-" * 5000 + "password: hunter2hunter", "hunter2hunter"),
+])
+def test_what_0_13_cut_is_cut(text: str, gone: str):
+    assert gone not in S._scrub_0_13(text)
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text", [
+    "**Authorization: required**",
+    "`Authorization: required`",
+    "(Authorization: required)",
+    "_Authorization: required_",
+    "«Authorization: обязателен»",
+    "`authorization: Optional[str]`",
+    "Authorization: Optional[access_token]",
+    "Authorization: required(обязательно)",
+    "Authorization: Basic base64(login:password)",
+    "Authorization: required)",
+    "Authorization: required*",
+    "Authorization: required**.",
+    "- **Authorization: Required!** — на каждом запросе",
+    "Заголовок `Authorization: обязателен` — без него 401.",
+    "Never log the header (`Authorization: Bearer ...`).",
+    "token: Bearer `required` for every call",
+])
+def test_a_rule_about_the_header_is_stored_as_written_inside_markup(text: str):
+    assert S.scrub(text) == text
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("**Authorization: abc123def456**", "abc123def456"),
+    ("`Authorization: admin:Pa55w0rd`", "Pa55w0rd"),
+    ("(Authorization: Bearer abc123DEF456ghi789)", "abc123DEF456ghi789"),
+    ("Authorization: admin(Pa55w0rd)", "Pa55w0rd"),
+    ("Authorization: required)abc123", "abc123"),
+    ("Authorization: abcdefgh**1234", "1234"),
+])
+def test_markup_around_a_credential_does_not_keep_it(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("make", [
+    lambda n: "Authorization: x(" + "." * n + "1",
+    lambda n: "token: Bearer x(" + "." * n + "1",
+    lambda n: "Authorization: x" + "." * n + "1",
+    lambda n: "Authorization: x" + "(" * n + "1",
+    lambda n: "Authorization: x" + "[]" * (n // 2) + "1",
+    lambda n: "Authorization: x" + ":" * n + "1",
+    lambda n: "Authorization: x(" + ".:" * (n // 2),
+    lambda n: "Authorization: required** " * (n // 26),
+    lambda n: "a-" * (n // 2) + "token=abcdef",
+    lambda n: "token-" * (n // 6),
+])
+def test_scrub_time_is_linear_on_dots_brackets_and_colons(make):
+    """`Authorization: x(` and 8000 dots took 0.2 s and four times that for
+    each doubling: a dot was in two classes that stood side by side."""
+    import time
+    S.scrub(make(1000))
+
+    def best(n: int) -> float:
+        times = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            S.scrub(make(n))
+            times.append(time.perf_counter() - t0)
+        return min(times)
+
+    half, whole = best(150_000), best(300_000)
+    assert whole < 2.0, f"{whole:.2f}s"
+    assert whole < max(0.2, half * 3.2), (half, whole)
