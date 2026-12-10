@@ -271,6 +271,7 @@ def test_the_session_end_watchdog_fires_at_session_ends_limit(tmp_path):
            if not k.startswith(("SKILLMEM_", "MEM_", "XDG_"))}
     env.update(HOME=str(home), SKILLMEM_HOME=str(home / "store"),
                SKILLMEM_STATE_DIR=str(home / "state"), PYTHONPATH=str(ROOT),
+               SKILLMEM_RECAP_STOP_MODEL="1",   # Stop calls the model here
                PATH=f"{home / 'bin'}{os.pathsep}{env.get('PATH', '')}")
     # the reserve is switched off, or the model's own timeout would come first
     driver = ("import sys, skillmem.hooks as H; "

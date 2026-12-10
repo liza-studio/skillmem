@@ -4,9 +4,18 @@
 
 Hardening: what the secret filter cuts and where it is applied, a recap child
 that cannot outlive its hook, and an import that no longer locks other
-sessions out of the database. Everything below the first nine entries was
+sessions out of the database. Everything below the first ten entries was
 already on this line of code, unreleased, since 0.13.0.
 
+- **Stop's recap no longer calls a model.** After a turn the hook writes a
+  mechanical note from the transcript: the last requests, the files changed,
+  the tools used, how the last answer began, and the request that got no
+  answer, if one did. No `claude`, no slot, nothing leaves the machine, and
+  the note passes the secret filter. The model is called once, at SessionEnd,
+  and its recap replaces the mechanical note; with no free slot or no answer
+  the mechanical note stays. A note a model wrote is never replaced by a
+  mechanical one. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on
+  Stop, exactly as through 0.13.0.
 - **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,
   `CLIENT_SECRET=` and `*_KEY=` passed it: `\b` does not fall between `_` and
   a letter. Also cut now: `Authorization:` values, `Bearer` / `Basic`

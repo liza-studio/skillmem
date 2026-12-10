@@ -1903,6 +1903,15 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 RECAP_MODEL = os.environ.get("SKILLMEM_RECAP_MODEL", "claude-haiku-4-5-20251001")
 RECAP_TIMEOUT = _env_int("SKILLMEM_RECAP_TIMEOUT", 85, 5, 600)
 RECAP_MAX_TRANSCRIPT = 51_200  # last 50KB of filtered text
+
+
+def recap_stop_calls_model() -> bool:
+    """SKILLMEM_RECAP_STOP_MODEL=1: Stop's recap is the model's, as it was
+    through 0.13.0. Without it Stop writes the mechanical note and the model
+    is called once, when the session ends."""
+    return os.environ.get("SKILLMEM_RECAP_STOP_MODEL") == "1"
+
+
 RECAP_SCRUB_MARGIN = 4_096     # see _recap: longer than a secret, a private key included
 # Stop fires after every assistant turn: at most one model call per session
 # per interval, and one note per session per day.
@@ -2250,6 +2259,78 @@ def _filter_transcript(path: Path) -> str:
     return "\n".join(out)
 
 
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _mechanical_note(path: Path) -> str:
+    """A recap put together from the transcript with no model: what was
+    asked, what was run and changed, how it ended. Only what the transcript
+    states; what takes judgement (decisions, new rules) is not written. Each
+    quoted text is filtered before it is cut short: half a secret is not one
+    the filter knows."""
+    asked: list[str] = []
+    files: dict[str, None] = {}
+    tools: dict[str, int] = {}
+    answer, answered = "", True
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
+                continue
+            message = rec.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            blocks = ([{"type": "text", "text": content}] if isinstance(content, str)
+                      else [b for b in content if isinstance(b, dict)]
+                      if isinstance(content, list) else [])
+            text = " ".join(b["text"] for b in blocks
+                            if b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
+            if rec["type"] == "user":
+                # a tool's result and Claude Code's own plumbing are not requests
+                if text and not text.startswith(_SYNTHETIC_TURN_PREFIXES):
+                    asked.append(text)
+                    answered = False
+                continue
+            for b in blocks:
+                if b.get("type") != "tool_use" or not isinstance(b.get("name"), str):
+                    continue
+                tools[b["name"]] = tools.get(b["name"], 0) + 1
+                given = b.get("input") if isinstance(b.get("input"), dict) else {}
+                target = given.get("file_path") or given.get("notebook_path")
+                if b["name"] in _EDIT_TOOLS and isinstance(target, str):
+                    files.pop(target, None)
+                    files[target] = None        # the latest edit last
+            if text:
+                answer, answered = text, True
+    if not asked:
+        return ""
+    out = ["_Mechanical recap: put together from the transcript, no model read it._", ""]
+    if not answered:
+        out += ["## UNFINISHED",
+                f"- The last request got no answer: {_one_line(S.scrub(asked[-1]), 300)}", ""]
+    done = []
+    if files:
+        names = list(files)[-20:]
+        done.append(f"- Files changed ({len(files)}): " + ", ".join(names))
+    if tools:
+        ranked = sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        done.append("- Tools used: " + ", ".join(f"{name} ×{n}" for name, n in ranked))
+    if answer:
+        done.append(f"- The last answer began: {_one_line(S.scrub(answer), 300)}")
+    if done:
+        out += ["## DONE", *done, ""]
+    out += [f"## REQUESTS (the last {min(len(asked), 5)} of {len(asked)})",
+            *(f"- {_one_line(S.scrub(t), 200)}" for t in asked[-5:])]
+    return "\n".join(out)
+
+
 @hook_group.command("session-recap")
 def session_recap() -> None:
     """Session recap via `claude -p` → session note in the project's memory/."""
@@ -2366,6 +2447,67 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     # seen whole and does not leave its tail.
     payload = S.scrub(filtered.encode("utf-8")[-(cap + RECAP_SCRUB_MARGIN):].decode(
         "utf-8", errors="replace")).encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+
+    # The date and the session, the same for every rewrite of the note. Not a
+    # line of the answer: the first one is whatever the model opened with.
+    desc = f"Session recap {day} ({sid})"
+
+    def index(path: Path) -> None:
+        _index_tracked(session_id, path)
+
+    def publish(summary: str, *, mechanical: bool = False) -> str:
+        ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # before the note is written: a kill between the write and the index
+        # must not leave a note nothing will index
+        if not _mark_unindexed(session_id, outfile):
+            _note("no-unindexed-marker")
+        return _publish_note(outfile, basis,
+            "---\n"
+            f"name: {slug}\n"
+            f"description: {json.dumps(desc, ensure_ascii=False)}\n"
+            "metadata:\n"
+            "  type: note\n"
+            "  origin: derived\n"
+            f"  source_session: {session_id}\n"
+            f"  ended_at: {ended}\n"
+            f"  transcript_bytes: {basis}\n"
+            + ("  recap: mechanical\n" if mechanical else "") +
+            "---\n\n"
+            f"{summary}\n", index)
+
+    # The mechanical note first, whenever the transcript has grown past the
+    # note on disk: it needs no model, no `claude` and no slot. The model's
+    # recap, when one is made below, replaces it; when none is (Stop, every
+    # slot busy, no answer in time), this is the note that stays.
+    as_before = recap_stop_calls_model()   # then no mechanical note at all
+    by_model = force or as_before
+    if not as_before:
+        try:
+            head = outfile.read_text(encoding="utf-8", errors="replace")[:2000]
+        except OSError:
+            head = ""
+        mechanical = _mechanical_note(transcript)
+        if head and "\n  recap: mechanical\n" not in head:
+            # a model wrote the note on disk (the session ended once and was
+            # resumed): what it says is not replaced by a list of requests
+            if not by_model:
+                return "skip:model-note-stands"
+        elif mechanical and _note_basis(outfile) < basis:
+            problem = publish(mechanical, mechanical=True)
+            if not problem:
+                _note(f"wrote {outfile.name} (mechanical)")
+            elif not by_model:
+                return problem
+        elif not by_model:
+            return "skip:unchanged" if mechanical else "skip:no-text"
+        if not by_model:
+            try:        # the attempt, for the rate limit above
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(str(os.getpid()), encoding="utf-8")
+            except OSError:
+                pass
+            _index_left_behind(None, limit=5)
+            return ""
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
@@ -2493,30 +2635,7 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     if code != 0 or len(summary) < 100:
         return f"model-failed rc={code} len={len(summary)} transcript={len(payload)}b"
 
-    # The date and the session, the same for every rewrite of the note. Not a
-    # line of the answer: the first one is whatever the model opened with.
-    desc = f"Session recap {day} ({sid})"
-    ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def index(path: Path) -> None:
-        _index_tracked(session_id, path)
-
-    # before the note is written: a kill between the write and the index must
-    # not leave a note nothing will index
-    if not _mark_unindexed(session_id, outfile):
-        _note("no-unindexed-marker")
-    problem = _publish_note(outfile, basis,
-        "---\n"
-        f"name: {slug}\n"
-        f"description: {json.dumps(desc, ensure_ascii=False)}\n"
-        "metadata:\n"
-        "  type: note\n"
-        "  origin: derived\n"
-        f"  source_session: {session_id}\n"
-        f"  ended_at: {ended}\n"
-        f"  transcript_bytes: {basis}\n"
-        "---\n\n"
-        f"{summary}\n", index)
+    problem = publish(summary)
     if problem:
         return problem
     _note(f"wrote {outfile.name} ({len(summary)}b)")

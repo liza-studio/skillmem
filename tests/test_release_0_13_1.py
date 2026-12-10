@@ -476,6 +476,7 @@ def slow_claude(tmp_path: Path) -> dict:
            if not k.startswith(("SKILLMEM_", "MEM_", "XDG_"))}
     env.update(HOME=str(home), SKILLMEM_HOME=str(home / "store"),
                SKILLMEM_STATE_DIR=str(home / "state"), PYTHONPATH=str(ROOT),
+               SKILLMEM_RECAP_STOP_MODEL="1",   # Stop calls the model here
                PIDFILE=str(home / "pids"),
                PATH=f"{home / 'bin'}{os.pathsep}{env.get('PATH', '')}")
     return {"claude": claude, "env": env, "pidfile": home / "pids",
@@ -858,3 +859,155 @@ def test_a_recap_asked_for_by_hand_is_not_dropped_for_a_busy_slot(recap_env, mon
         for lock in held:
             H._release(lock)
     assert problem == "" and len(calls) == 1
+
+
+# --------------------------------------------------------------------------- #
+# step 11: Stop writes a mechanical note; the model is called when the session ends
+# --------------------------------------------------------------------------- #
+
+def _turns(extra_user: str | None = None) -> list[dict]:
+    """A transcript in Claude Code's shape: requests, tool calls, their
+    results, answers, and the plumbing in between."""
+    def user(text): return {"type": "user", "message": {"role": "user", "content": text}}
+    def result(tool_id): return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_id, "content": "ok, 3 passed"}]}}
+    def assistant(*blocks): return {"type": "assistant", "message": {
+        "role": "assistant", "content": list(blocks)}}
+    def text(t): return {"type": "text", "text": t}
+    def tool(name, tool_id, **given): return {"type": "tool_use", "id": tool_id, "name": name,
+                                              "input": given}
+    turns = [
+        {"type": "summary", "summary": "nginx work"},
+        user("<system-reminder>hook output</system-reminder>"),
+        user(f"Почини перезагрузку nginx после деплоя. Ключ, если надо: {LEAK}"),
+        assistant({"type": "thinking", "thinking": "look at the unit first"},
+                  text("Смотрю конфиг и скрипт деплоя."),
+                  tool("Read", "t1", file_path="/srv/app/deploy.sh")),
+        result("t1"),
+        assistant(tool("Edit", "t2", file_path="/srv/app/deploy.sh",
+                       old_string="restart", new_string="reload")),
+        result("t2"),
+        assistant(tool("Bash", "t3", command="nginx -t && systemctl reload nginx")),
+        result("t3"),
+        assistant(tool("Write", "t4", file_path="/srv/app/docs/DEPLOY.md", content="reload")),
+        result("t4"),
+        assistant(text("Готово: deploy.sh теперь делает reload вместо restart, "
+                       "проверка nginx -t перед ним. Описал в docs/DEPLOY.md.")),
+        user("Теперь добавь проверку health-страницы после reload"),
+        assistant(tool("Edit", "t5", file_path="/srv/app/deploy.sh",
+                       old_string="reload", new_string="reload && curl -f localhost/health")),
+        result("t5"),
+        assistant(tool("Bash", "t6", command="bash deploy.sh --dry-run")),
+        result("t6"),
+        assistant(text("Добавил curl -f localhost/health после reload; сухой прогон прошёл.")),
+    ]
+    if extra_user:
+        turns.append(user(extra_user))
+    return turns + [{"type": "system", "content": "padding"}] * 10
+
+
+@pytest.fixture
+def worked(recap_env, monkeypatch) -> dict:
+    """The default: SKILLMEM_RECAP_STOP_MODEL is not set."""
+    monkeypatch.delenv("SKILLMEM_RECAP_STOP_MODEL", raising=False)
+    monkeypatch.setattr(H, "RECAP_MIN_INTERVAL", 0)
+    Path(recap_env["transcript_path"]).write_text(
+        "\n".join(json.dumps(t, ensure_ascii=False) for t in _turns()) + "\n", encoding="utf-8")
+    return recap_env
+
+
+def _note_text(env: dict) -> str:
+    (note,) = env["memory"].glob("session-*.md")
+    return note.read_text(encoding="utf-8")
+
+
+def test_stop_writes_a_note_with_no_claude_on_the_machine(worked, monkeypatch):
+    monkeypatch.setattr(H.shutil, "which", lambda *_: None)
+    monkeypatch.setattr(H, "_run_child", lambda *a, **k: pytest.fail("a model was called"))
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    (ev,) = _events(worked)
+    assert ev["status"] == "ok", ev
+    note = _note_text(worked)
+    assert "\n  recap: mechanical\n" in note and f"source_session: {SID}" in note
+    assert "## DONE" in note and "## REQUESTS" in note
+    assert "/srv/app/deploy.sh" in note and "/srv/app/docs/DEPLOY.md" in note
+    assert "Edit ×2" in note and "Bash ×2" in note and "Read ×1" in note
+    assert "Теперь добавь проверку health-страницы" in note
+    assert "Добавил curl -f localhost/health" in note            # how it ended
+    # nothing a model would have to decide, and no plumbing
+    assert "## DECISIONS" not in note and "## UNFINISHED" not in note
+    assert "system-reminder" not in note and "3 passed" not in note and "thinking" not in note
+    for secret in SECRETS:
+        assert secret not in note
+    stored = S.get(S.connect(worked["db"]), next(worked["memory"].glob("session-*.md")).stem)
+    assert stored is not None and stored.origin == "derived"
+    shown = _hook(worked, "session-history")
+    assert "Теперь добавь проверку health-страницы" in shown or "Files changed" in shown
+    assert not any(secret in shown for secret in SECRETS)
+
+
+def test_stop_does_not_call_the_model_and_session_end_calls_it_once(worked, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert calls == []
+    assert [e["reason"] for e in _events(worked)] == ["", "skip:unchanged"]
+    assert "recap: mechanical" in _note_text(worked)
+    _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    assert len(calls) == 1
+    note = _note_text(worked)
+    assert "## DECISIONS" in note and "recap: mechanical" not in note
+
+
+def test_the_mechanical_note_stays_when_the_final_recap_gets_no_model(worked, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)
+    held = _take_every_slot()
+    try:                                        # no Stop before it: the session was short
+        _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    finally:
+        for lock in held:
+            H._release(lock)
+    assert calls == [] and _events(worked)[-1]["reason"] == "skip:busy"
+    assert "recap: mechanical" in _note_text(worked) and "## REQUESTS" in _note_text(worked)
+
+    def late(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(H, "_run_child", late)
+    _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    assert _events(worked)[-1]["reason"].startswith("timeout after")
+    assert "recap: mechanical" in _note_text(worked)
+
+
+def test_a_request_left_without_an_answer_is_the_unfinished_one(worked, monkeypatch):
+    Path(worked["transcript_path"]).write_text("\n".join(
+        json.dumps(t, ensure_ascii=False)
+        for t in _turns("А ещё откати вчерашний релиз")) + "\n", encoding="utf-8")
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    note = _note_text(worked)
+    assert "## UNFINISHED" in note
+    assert "The last request got no answer: А ещё откати вчерашний релиз" in note
+    assert note.index("## UNFINISHED") < note.index("## DONE")
+
+
+def test_a_note_the_model_wrote_is_not_replaced_by_a_mechanical_one(worked, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    models = _note_text(worked)
+    assert "## DECISIONS" in models
+    with Path(worked["transcript_path"]).open("a", encoding="utf-8") as fh:    # resumed
+        fh.write(json.dumps({"type": "user", "message": {"content": "ещё вопрос после паузы"}}) + "\n")
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert _events(worked)[-1]["reason"] == "skip:model-note-stands"
+    assert _note_text(worked) == models and len(calls) == 1
+
+
+def test_one_variable_brings_the_model_back_to_stop(worked, monkeypatch):
+    monkeypatch.setenv("SKILLMEM_RECAP_STOP_MODEL", "1")
+    calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert len(calls) == 1
+    note = _note_text(worked)
+    assert "## DECISIONS" in note and "recap: mechanical" not in note
+    assert "(mechanical)" not in json.dumps(_events(worked))
