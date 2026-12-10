@@ -98,3 +98,36 @@ def test_a_long_name_costs_no_more_than_a_short_one():
         t0 = time.perf_counter()
         S.scrub(text)
         assert time.perf_counter() - t0 < 2.0, unit
+
+
+# --------------------------------------------------------------------------- #
+# `token: Bearer <key>` — the scheme's word is not the value
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, gone, out", [
+    ("token: Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0", "9f8e7d6c5b4a",
+     "token: Bearer [secret redacted]"),
+    ("secret: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "QWxhZGRpbjpvcGVu",
+     "secret: Basic [secret redacted]"),
+    # too short and too plain for a credential met in prose; after a name it is one
+    ("password: Bearer abcdefghijkl", "abcdefghijkl", "password: Bearer [secret redacted]"),
+    ('{"token": "Bearer abcdefgh1234"}', "abcdefgh1234", '{"token": "Bearer [secret redacted]"}'),
+    ("API_KEY=token abcdefgh1234 next", "abcdefgh1234", "API_KEY=token [secret redacted] next"),
+    ("ACCESS_TOKEN=bearer\tabcdefgh1234", "abcdefgh1234", "ACCESS_TOKEN=bearer\t[secret redacted]"),
+])
+def test_a_scheme_word_after_a_name_is_not_the_secret(text: str, gone: str, out: str):
+    assert _cut(text, gone) == out
+
+
+def test_a_name_inside_what_was_cut_after_a_scheme_word_is_not_read_again():
+    assert (S.scrub("token: Bearer password=hunter2hunter rest")
+            == "token: Bearer [secret redacted] rest")
+
+
+def test_what_0_13_0_cut_after_a_name_is_still_cut():
+    for text, gone in [("password=hunter", "hunter"), ("x.token: abcdef", "abcdef"),
+                       ("my-secret = 'abcdef'", "abcdef"), ("apikey:abcdef", "abcdef"),
+                       ("access-token:\n  abcdef", "abcdef"), ("PWD=abcdef", "abcdef"),
+                       ("a" * 150 + "-token=abcdef", "=abcdef")]:
+        assert S._scrub_0_13(text) != text, text
+        _cut(text, gone)

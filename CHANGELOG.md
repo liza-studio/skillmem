@@ -40,6 +40,8 @@ already on this line of code, unreleased, since 0.13.0.
   either case: `PGPASSWORD=`, `MYSQL_PWD=`, `clientSecret=`, `accessToken`,
   `SMTP_PASS=`, `aws_secret_access_key =`, `secret_key=`, `private_key:` are
   cut; `sort_key=`, `bypass=`, `tokens:`, `password_policy=` are not.
+  In `token: Bearer <key>` the key is cut and the word `Bearer` stays; it
+  was the other way round.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

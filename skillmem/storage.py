@@ -81,12 +81,16 @@ _TOKEN_PREFIX = _re.compile(
 # its own after `_` or `-`: `bypass=` is not a password.
 _SECRET_ASSIGN_WIDE = _re.compile(
     r"""(?i)(?<![\w\-])"""
-    r"""([\w\-]{0,80}?(?:password|passwd|pwd|secret|token|пароль|[_\-]pass"""
+    r"""([\w\-]{0,200}?(?:password|passwd|pwd|secret|token|пароль|[_\-]pass"""
     r"""|(?:api|secret|private|access|auth|signing|encryption)[_\-]?key)"""
     r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
     # "password": "…" in JSON, 'password': '…' in a dict, 'password' => '…'
-    r"""(["']?\s*(?::=|=>|[:=])\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
+    r"""(["']?\s*(?::=|=>|[:=])\s*)(["']?)(?!\[[a-z\-]+ redacted\])"""
+    r"""([^\s"',;]{6,}|(?:basic|token)(?=[ \t]+[^\s"',;]{8}))(["']?)""",
 )
+# `token: Bearer <key>`: the scheme's word is not the value, what follows it is
+_SCHEME_WORD = _re.compile(r"(?i)(?:bearer|basic|token)\Z")
+_AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
 # --password X, --token X; not another option or a variable's name after it
 _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
@@ -938,7 +942,7 @@ class MemoryItem:
 
 def scrub(text: str) -> str:
     """What is stored, and what a hook passes on, in place of ``text``."""
-    text = _scrub_0_13(text)
+    text = _scrub_blocks_0_13(text)
     text = _PEM_HEAD.sub("[private-key redacted]", text)
     if "PRIVATE KEY-----" in text:     # an END whose BEGIN was cut off
         kept, at = [], 0
@@ -951,22 +955,45 @@ def scrub(text: str) -> str:
     text = _AUTH_HEADER.sub(r"\1[secret redacted]", text)
     text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
     text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
-    text = _SECRET_ASSIGN_WIDE.sub(r"\1\2\3[secret redacted]\5", text)
-    return text
+    return _scrub_assign(text)
+
+
+def _scrub_assign(text: str) -> str:
+    """``name = value`` for a name that is a secret's: the value goes, the
+    name, the separator and the quotes stay. Every name 0.13.0 knew is among
+    these, so its own rule is not run before this one: it took the scheme's
+    word in ``token: Bearer <key>`` for the value and left the key."""
+    out, at = [], 0
+    for m in _SECRET_ASSIGN_WIDE.finditer(text):
+        if m.start() < at:          # inside what was just cut
+            continue
+        start, end = m.span(4)
+        if _SCHEME_WORD.match(m[4]):
+            after = _AFTER_SCHEME.match(text, end)
+            if after and after[1].startswith("["):
+                continue            # already cut, by the scheme's own rule
+            if after:
+                start, end = after.span(1)
+        out += [text[at:start], "[secret redacted]"]
+        at = end
+    return "".join(out) + text[at:] if out else text
 
 
 def _scrub_0_13(text: str) -> str:
     """The filter as it was through 0.13.0. A record stored then is compared
     with it (see upsert): the wider filter is for text that is new."""
+    text = _scrub_blocks_0_13(text)
+    # keep the key name and separator, mask only the value
+    return _SECRET_ASSIGN.sub(r"\1\2\3[secret redacted]\5", text)
+
+
+def _scrub_blocks_0_13(text: str) -> str:
     text = _PRIVATE_BLOCK.sub("[private redacted]", text)
     text = _PEM_KEY.sub("[private-key redacted]", text)
     text = _API_KEY.sub("[api-key redacted]", text)
     text = _AWS_KEY.sub("[aws-key redacted]", text)
     text = _TG_BOT_TOKEN.sub("[tg-token redacted]", text)
-    text = _JWT.sub("[jwt redacted]", text)
-    # keep the key name and separator, mask only the value
-    text = _SECRET_ASSIGN.sub(r"\1\2\3[secret redacted]\5", text)
-    return text
+    return _JWT.sub("[jwt redacted]", text)
 
 
 # --------------------------------------------------------------------------- #
