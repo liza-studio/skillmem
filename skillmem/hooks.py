@@ -2114,11 +2114,33 @@ def _note_basis(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _publish_note(outfile: Path, basis: int, text: str,
+# what a session did after the model's recap of it, added below that recap
+_AFTER_RECAP = "## AFTER THIS RECAP (mechanical)"
+
+
+def _model_note(path: Path) -> tuple[str, int] | None:
+    """What a model wrote in the note on disk, and how much of the transcript
+    it had read. None: there is no note, or it is the mechanical one."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.strip() or "\n  recap: mechanical\n" in text[:2000]:
+        return None
+    head, rule, body = text[4:].partition("\n---\n") if text.startswith("---\n") else ("", "", "")
+    if not rule:            # no front matter: all of it is someone's text
+        head, body = "", text
+    read = (re.search(r"^\s*model_transcript_bytes:\s*(\d+)\s*$", head, re.M)
+            or re.search(r"^\s*transcript_bytes:\s*(\d+)\s*$", head, re.M))
+    return body.split("\n" + _AFTER_RECAP, 1)[0].strip(), int(read.group(1)) if read else 0
+
+
+def _publish_note(outfile: Path, basis: int, text: str | Callable[[], str],
                   index: Callable[[Path], None] | None = None) -> str:
     """Compare-and-swap the note: re-read the basis INSIDE a short lock, which
     covers the write and ``index`` (the database copy), not the model call, so
-    whoever read less of the transcript never lands last in either."""
+    whoever read less of the transcript never lands last in either. A callable
+    ``text`` is asked under the lock and may decline with ""."""
     path = outfile.with_name(outfile.name + ".publock")
     lock = None
     for _ in range(250):  # ~5s worth of tries; the holder may be indexing
@@ -2132,6 +2154,10 @@ def _publish_note(outfile: Path, basis: int, text: str,
         written = _note_basis(outfile)
         if written > basis:
             return f"skip:stale basis={basis} < written={written}"
+        if callable(text):      # from the note as it is now, not as it was read
+            text = text()
+            if not text:
+                return "skip:model-note-stands"
         tmp = outfile.with_name(outfile.name + f".tmp-{os.getpid()}")
         try:
             # a model's summary of a transcript: what the transcript quoted
@@ -2338,20 +2364,21 @@ def _note_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _mechanical_note(path: Path) -> str:
+def _mechanical_note(path: Path, start: int = 0) -> str:
     """A recap put together from the transcript with no model: what was
     asked, what was run and changed, how it ended. Only what the transcript
     states; what takes judgement (decisions, new rules) is not written. Each
     quoted text is filtered before it is cut short: half a secret is not one
-    the filter knows."""
+    the filter knows. ``start``: the byte of the transcript to read from."""
     asked: list[str] = []
     files: dict[str, None] = {}
     tools: dict[str, int] = {}
     answer, answered = "", True
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+    with path.open("rb") as fh:
+        fh.seek(start)
+        for raw in fh:
             try:
-                rec = json.loads(line)
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
             except Exception:
                 continue
             if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
@@ -2528,57 +2555,80 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
 
     def publish(summary: str, *, mechanical: bool = False) -> str:
         ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # before the note is written: a kill between the write and the index
-        # must not leave a note nothing will index
-        if not _mark_unindexed(session_id, outfile):
-            _note("no-unindexed-marker")
-        return _publish_note(outfile, basis,
-            "---\n"
-            f"name: {slug}\n"
-            f"description: {json.dumps(desc, ensure_ascii=False)}\n"
-            "metadata:\n"
-            "  type: note\n"
-            "  origin: derived\n"
-            f"  source_session: {session_id}\n"
-            f"  ended_at: {ended}\n"
-            f"  transcript_bytes: {basis}\n"
-            + ("  recap: mechanical\n" if mechanical else "") +
-            "---\n\n"
-            f"{summary}\n", index)
 
-    # The mechanical note first, whenever the transcript has grown past the
-    # note on disk: it needs no model, no `claude` and no slot. The model's
-    # recap, when one is made below, replaces it; when none is (Stop, every
-    # slot busy, no answer in time), this is the note that stays.
+        def note(body: str, *extra: str) -> str:
+            # before the note is written: a kill between the write and the
+            # index must not leave a note nothing will index
+            if not _mark_unindexed(session_id, outfile):
+                _note("no-unindexed-marker")
+            return ("---\n"
+                    f"name: {slug}\n"
+                    f"description: {json.dumps(desc, ensure_ascii=False)}\n"
+                    "metadata:\n"
+                    "  type: note\n"
+                    "  origin: derived\n"
+                    f"  source_session: {session_id}\n"
+                    f"  ended_at: {ended}\n"
+                    f"  transcript_bytes: {basis}\n"
+                    + "".join(f"  {line}\n" for line in extra) +
+                    "---\n\n"
+                    f"{body}\n")
+
+        def without_a_model() -> str:
+            # Under the publish lock: the note is read as it is now. What a
+            # model wrote is never replaced by a list of requests, also when
+            # its recap landed while this one was being put together: it
+            # stays whole, and what the session did after it goes below it.
+            models = _model_note(outfile)
+            if models is None:
+                return note(summary, "recap: mechanical") if summary else ""
+            body, read = models
+            later = _mechanical_note(transcript, read)
+            if not later:
+                return ""
+            return note(f"{body}\n\n{_AFTER_RECAP}\n" + later.replace("\n## ", "\n### "),
+                        f"model_transcript_bytes: {read}")
+
+        return _publish_note(outfile, basis, without_a_model if mechanical else note(summary),
+                             index)
+
+    def mechanical_note() -> str:
+        """The note that needs no model, no `claude` and no slot, written
+        whenever the transcript has grown past the note on disk: the
+        mechanical recap, or under a model's recap what was done after it."""
+        models = _model_note(outfile) is not None
+        grown = _note_basis(outfile) < basis
+        if models and not grown:
+            return "skip:model-note-stands"
+        summary = "" if models else _mechanical_note(transcript)
+        if not models and not summary:
+            return "skip:no-text"
+        if not grown:
+            return "skip:unchanged"
+        problem = publish(summary, mechanical=True)
+        if not problem:
+            _note(f"wrote {outfile.name} (mechanical)")
+        return problem
+
+    # The mechanical note first. The model's recap, when one is made below,
+    # replaces it; when none is (Stop, every slot busy, no answer in time),
+    # this is the note that stays.
     as_before = recap_stop_calls_model()     # the model on Stop, and no mechanical note
     by_model = force or as_before
     if not as_before:
-        try:
-            head = outfile.read_text(encoding="utf-8", errors="replace")[:2000]
-        except OSError:
-            head = ""
-        mechanical = _mechanical_note(transcript)
-        if head and "\n  recap: mechanical\n" not in head:
-            # a model wrote the note on disk (the session ended once and was
-            # resumed): what it says is not replaced by a list of requests
-            if not by_model:
-                return "skip:model-note-stands"
-        elif mechanical and _note_basis(outfile) < basis:
-            problem = publish(mechanical, mechanical=True)
-            if not problem:
-                _note(f"wrote {outfile.name} (mechanical)")
-            elif not by_model:
+        problem = mechanical_note()
+        if not by_model:
+            if problem and problem != "skip:model-note-stands":
                 return problem
-        elif not by_model:
-            return "skip:unchanged" if mechanical else "skip:no-text"
-    if not by_model:
-        try:        # the attempt, for the rate limit above
-            stamp.parent.mkdir(parents=True, exist_ok=True)
-            stamp.write_text(str(os.getpid()), encoding="utf-8")
-        except OSError:
-            pass
-        _index_left_behind(None, limit=5)
-        return ""
+            try:        # the attempt, for the rate limit above
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(str(os.getpid()), encoding="utf-8")
+            except OSError:
+                pass
+            if problem:
+                return problem
+            _index_left_behind(None, limit=5)
+            return ""
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
@@ -2624,6 +2674,10 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
             slot = _acquire_recap_slot()
     if slot is None and (is_session_end or not force):
         _release(session_lock)
+        if as_before and is_session_end:
+            # through 0.13.0 the final recap ran without a slot: the
+            # session's last work is not left with no note at all
+            mechanical_note()
         return "skip:busy"
     if slot is None:     # asked for by hand: the owner's call is not dropped
         _note("final-runs-without-slot")

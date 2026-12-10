@@ -1,7 +1,9 @@
 """0.13.1: a wider secret filter, the recap's child and its text, MCP hints."""
 from __future__ import annotations
 
+import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -966,8 +968,132 @@ def test_a_note_the_model_wrote_is_not_replaced_by_a_mechanical_one(worked, monk
     with Path(worked["transcript_path"]).open("a", encoding="utf-8") as fh:    # resumed
         fh.write(json.dumps({"type": "user", "message": {"content": "ещё вопрос после паузы"}}) + "\n")
     _hook(worked, "session-recap", hook_event_name="Stop")
-    assert _events(worked)[-1]["reason"] == "skip:model-note-stands"
+    note = _note_text(worked)
+    assert "recap: mechanical" not in note and len(calls) == 1
+    assert "## DECISIONS\nreload, not restart.\n" + "x" * 120 in note      # whole
+
+
+def _resumed(env: dict, monkeypatch, request: str) -> tuple[list[dict], str]:
+    """The session ended, a model wrote its note, and the session went on."""
+    calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    _hook(env, "session-recap", hook_event_name="SessionEnd")
+    models = _note_text(env)
+    assert "## DECISIONS" in models and len(calls) == 1
+    _more(env, request)
+    return calls, models
+
+
+def _more(env: dict, request: str) -> None:
+    with Path(env["transcript_path"]).open("a", encoding="utf-8") as fh:
+        for rec in ({"type": "user", "message": {"content": request}},
+                    {"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t9", "name": "Write",
+                         "input": {"file_path": "/srv/app/ROLLBACK.md"}}]}}):
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def test_work_after_the_models_note_is_added_below_it(worked, monkeypatch):
+    """Review, round 3: with a model's note on disk Stop wrote nothing, and a
+    final recap that got no slot wrote nothing either: what the session did
+    after the note was in no note at all."""
+    calls, models = _resumed(worked, monkeypatch, f"откати вчерашний релиз, ключ {LEAK}")
+    read = re.search(r"transcript_bytes: (\d+)", models)[1]
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert _events(worked)[-1]["status"] == "ok" and len(calls) == 1
+    note = _note_text(worked)
+    body, after = note.split(H._AFTER_RECAP)
+    assert "## DECISIONS\nreload, not restart.\n" + "x" * 120 in body
+    assert "recap: mechanical" not in body
+    assert "откати вчерашний релиз" in after and "/srv/app/ROLLBACK.md" in after
+    assert "Почини перезагрузку nginx" not in after       # what the model had read
+    assert not any(secret in note for secret in SECRETS)
+    stored = S.get(S.connect(worked["db"]), next(worked["memory"].glob("session-*.md")).stem)
+    assert stored is not None and "откати вчерашний релиз" in stored.body
+    # nothing new: the note stands, and the transcript is not read again at once
+    monkeypatch.setattr(H, "RECAP_MIN_INTERVAL", 600)
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert _events(worked)[-1]["reason"] == "skip:debounce"
+    assert _note_text(worked) == note
+    # more work: the part below the recap is written again, not a second one
+    monkeypatch.setattr(H, "RECAP_MIN_INTERVAL", 0)
+    _more(worked, "и напиши об этом в канал")
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    note = _note_text(worked)
+    assert note.count(H._AFTER_RECAP) == 1 and note.count("## DECISIONS") == 1
+    assert "откати вчерашний релиз" in note and "и напиши об этом в канал" in note
+    assert f"model_transcript_bytes: {read}\n" in note
+
+
+def test_a_models_note_with_nothing_after_it_stands_and_is_rate_limited(worked, monkeypatch):
+    calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    models = _note_text(worked)
+    H._recap_stamp(SID).unlink()            # the final recap's own, long ago
+    monkeypatch.setattr(H, "RECAP_MIN_INTERVAL", 600)
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert [e["reason"] for e in _events(worked)[-2:]] == ["skip:model-note-stands",
+                                                          "skip:debounce"]
     assert _note_text(worked) == models and len(calls) == 1
+
+
+def test_the_final_recap_with_no_slot_keeps_the_work_after_the_models_note(worked, monkeypatch):
+    calls, models = _resumed(worked, monkeypatch, "откати вчерашний релиз")
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)
+    held = _take_every_slot()
+    try:
+        _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    finally:
+        for lock in held:
+            H._release(lock)
+    assert len(calls) == 1 and _events(worked)[-1]["reason"] == "skip:busy"
+    note = _note_text(worked)
+    assert "reload, not restart." in note and "откати вчерашний релиз" in note
+    # a slot is free: the model reads the whole session and its note replaces both
+    _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    assert len(calls) == 2 and H._AFTER_RECAP not in _note_text(worked)
+
+
+def test_with_the_model_on_stop_a_final_recap_with_no_slot_still_leaves_a_note(
+        worked, monkeypatch):
+    """SKILLMEM_RECAP_STOP_MODEL=1 writes no mechanical note on Stop; through
+    0.13.0 the final recap ran without a slot, so the session had its note."""
+    monkeypatch.setenv("SKILLMEM_RECAP_STOP_MODEL", "1")
+    calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)
+    held = _take_every_slot()
+    try:
+        _hook(worked, "session-recap", hook_event_name="SessionEnd")
+    finally:
+        for lock in held:
+            H._release(lock)
+    assert calls == [] and _events(worked)[-1]["reason"] == "skip:busy"
+    assert "recap: mechanical" in _note_text(worked)
+    assert "Теперь добавь проверку health-страницы" in _note_text(worked)
+
+
+def test_a_models_note_that_lands_first_is_not_replaced_by_the_mechanical_one(
+        worked, monkeypatch):
+    """The kind of the note on disk was looked at before the publish lock was
+    taken: a model's recap of the same transcript, published in between, was
+    overwritten by the list of requests."""
+    real = H._mechanical_note
+    name = f"session-{datetime.now().strftime('%Y-%m-%d')}-{SID.replace('-', '')[:12]}.md"
+
+    def slow(path, *a):
+        text = real(path, *a)
+        size = Path(worked["transcript_path"]).stat().st_size
+        (worked["memory"] / name).write_text(
+            f"---\nname: x\nmetadata:\n  type: note\n  transcript_bytes: {size}\n---\n\n"
+            "## DECISIONS\nthe model's own.\n", encoding="utf-8")
+        return text
+
+    worked["memory"].mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(H, "_mechanical_note", slow)
+    _hook(worked, "session-recap", hook_event_name="Stop")
+    assert _events(worked)[-1]["reason"] == "skip:model-note-stands"
+    assert "the model's own." in _note_text(worked)
+    assert "recap: mechanical" not in _note_text(worked)
 
 
 def test_one_variable_brings_the_model_back_to_stop(worked, monkeypatch):
