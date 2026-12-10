@@ -30,11 +30,10 @@ already on this line of code, unreleased, since 0.13.0.
   https), `github_pat_`, `gho_`, `ghs_`, `xoxb-`, `xoxp-`, `hf_`, `пароль:`,
   and a private key block cut in half (BEGIN without END, END without BEGIN).
   `tokens: 12345678`, hashes, session ids, dates and amounts are left alone.
-- **The filter cuts personal data**: e-mail addresses, phone numbers (with a
-  plus and 10 to 15 digits, or eleven digits from an 8) and card numbers (13
-  to 19 digits that pass the Luhn check and start as a card does). Tax and
-  registration numbers, bank accounts, amounts, Telegram ids, IP addresses,
-  timestamps, `user@host` and `git@host:path` are left alone.
+- **The filter does not cut personal data.** E-mail addresses, phone numbers,
+  card numbers, tax and registration numbers, bank accounts, amounts,
+  Telegram ids and IP addresses are stored as written: a rule such as "send
+  mail from info@…" is the owner's own text.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

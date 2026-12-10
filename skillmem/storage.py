@@ -95,36 +95,6 @@ _AUTH_SCHEME = _re.compile(
 # scheme://user:password@host — postgres, mysql, mongodb, redis, amqp, https
 _URL_PASSWORD = _re.compile(
     r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^\s:/@]{0,64}):([^\s@/]{1,256})@")
-# Personal data. Narrow on purpose: a memory is full of numbers that are none.
-_EMAIL = _re.compile(
-    r"(?<![\w.+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]{0,63}@(?:[A-Za-z0-9\-]{1,63}\.){1,8}"
-    r"(?!(?:png|jpe?g|gif|svg|webp)\b)[A-Za-z]{2,24}"
-    r"(?![\w\-]|\.\w|[:/]\w)")       # not git@github.com:org/repo, not logo@2x.png
-# +7 999 123-45-67, +351963599550: a plus and 10 to 15 digits
-_PHONE_INTL = _re.compile(r"(?<![\w+])\+\d(?:[ \-()]{0,2}\d){9,14}(?!\d)")
-# 8 (999) 123-45-67, 89991234567: eleven digits from an 8, written as a phone
-_PHONE_RU = _re.compile(
-    r"(?<![\w.,+\-])8[ \-]?\(?\d{3}\)?[ \-]?\d{3}[ \-]?\d{2}[ \-]?\d{2}(?![\w]|[.,\-]\d)")
-_CARD = _re.compile(r"(?<![\w\-.])(?<!\d )\d(?:[ \-]?\d){12,18}(?![\w\-]|\.\d| \d)")
-
-
-def _card(m: "_re.Match[str]") -> str:
-    """A card number, or the digits as they were. 13 to 19 digits that pass
-    the Luhn check and start as a card does (3 to 6; Mir 2200-2204,
-    Mastercard 2221-2720), so a timestamp, an account or an amount stays.
-    An OGRN (13) or OGRNIP (15) valid by its own check digit stays too."""
-    d = _re.sub(r"\D", "", m.group())
-    if not (d[0] in "3456" or "2200" <= d[:4] <= "2204" or "2221" <= d[:4] <= "2720"):
-        return m.group()
-    total = sum(n if i % 2 == 0 else (n * 2 - 9 if n > 4 else n * 2)
-                for i, n in enumerate(int(c) for c in reversed(d)))
-    if total % 10:
-        return m.group()
-    if len(d) in (13, 15) and int(d[:-1]) % (len(d) - 2) % 10 == int(d[-1]):
-        return m.group()
-    return "[card redacted]"
-
-
 _WIKILINK = _re.compile(r"\[\[([^\]\n]+?)\]\]")
 
 
@@ -977,15 +947,7 @@ def scrub(text: str) -> str:
     text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
     text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
     text = _SECRET_ASSIGN_WIDE.sub(r"\1\2\3[secret redacted]\5", text)
-    return _scrub_personal(text)
-
-
-def _scrub_personal(text: str) -> str:
-    """E-mail addresses, phone numbers, card numbers."""
-    text = _EMAIL.sub("[email redacted]", text)
-    text = _CARD.sub(_card, text)
-    text = _PHONE_INTL.sub("[phone redacted]", text)
-    return _PHONE_RU.sub("[phone redacted]", text)
+    return text
 
 
 def _scrub_0_13(text: str) -> str:

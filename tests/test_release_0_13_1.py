@@ -211,7 +211,8 @@ def test_a_new_record_is_stored_filtered(home):
 
 
 # --------------------------------------------------------------------------- #
-# H2: personal data (its own commit: revert it if it cuts what it should not)
+# H2: personal data is not the filter's business (the filter that cut it was
+# reverted: it cut the owner's own rules and took amounts for phones)
 # --------------------------------------------------------------------------- #
 
 def _luhn_digit(head: str) -> str:
@@ -220,52 +221,24 @@ def _luhn_digit(head: str) -> str:
     return str(-total % 10)
 
 
-def _card_number(head: str) -> str:
-    return head + _luhn_digit(head)
+_VISA = "411111111111111" + _luhn_digit("411111111111111")     # 4111 1111 1111 1111
+_MIR = "220012345678901" + _luhn_digit("220012345678901")
 
-
-def _ogrn_like(first: str, length: int) -> str:
-    """Digits valid both as an OGRN (13) or OGRNIP (15) and by Luhn."""
-    for n in range(10_000):
-        head = f"{first}{n:0{length - 2}d}"
-        number = head + str(int(head) % (length - 2) % 10)
-        if _luhn_digit(number[:-1]) == number[-1]:
-            return number
-    raise AssertionError("none found")
-
-
-_VISA = _card_number("411111111111111")            # 4111 1111 1111 1111
-_MIR = _card_number("220012345678901")
-_AMEX = _card_number("37828224631000")
-
-PERSONAL_CUT = [
-    ("write to ivan.petrov@example.com today", "ivan.petrov@example.com", "[email redacted]"),
-    ("почта: Info+tenders@new-company.ru.", "Info+tenders@new-company.ru", "[email redacted]"),
-    ("<a@b.io>", "a@b.io", "[email redacted]"),
-    ("call +7 (999) 123-45-67 after six", "+7 (999) 123-45-67", "[phone redacted]"),
-    ("тел. +79991234567", "+79991234567", "[phone redacted]"),
-    ("тел. 8 (999) 123-45-67", "8 (999) 123-45-67", "[phone redacted]"),
-    ("тел. 89991234567.", "89991234567", "[phone redacted]"),
-    ("tg +351 963 599 550", "+351 963 599 550", "[phone redacted]"),
-    ("us +1-202-555-0143", "+1-202-555-0143", "[phone redacted]"),
-    (f"карта {_VISA}", _VISA, "[card redacted]"),
-    (f"карта {_VISA[:4]} {_VISA[4:8]} {_VISA[8:12]} {_VISA[12:]}", _VISA[4:8] + " " + _VISA[8:12],
-     "[card redacted]"),
-    (f"card {_VISA[:4]}-{_VISA[4:8]}-{_VISA[8:12]}-{_VISA[12:]}", _VISA[12:], "[card redacted]"),
-    (f"мир {_MIR}", _MIR, "[card redacted]"),
-    (f"amex {_AMEX}", _AMEX, "[card redacted]"),
-]
-
-# What a working memory is full of. None of it is personal data by this filter.
+# An address, a phone, a card, and what a working memory is full of.
 PERSONAL_KEPT = [
+    "письма слать с info@new-company.ru, копию на ivan.petrov@example.com",
+    "write to ivan.petrov@example.com today, <a@b.io>",
+    "call +7 (999) 123-45-67 after six, тел. +79991234567",
+    "тел. 8 (999) 123-45-67, тел. 89991234567.",
+    "tg +351 963 599 550, us +1-202-555-0143",
+    f"карта {_VISA}, card {_VISA[:4]}-{_VISA[4:8]}-{_VISA[8:12]}-{_VISA[12:]}, мир {_MIR}",
     "tokens: 12345678",
     "ИНН 7707083893, ИНН 500100732259, КПП 770701001, БИК 044525225",
     "ОГРН 1027700132195, ОГРНИП 304500116000157",
-    f"ОГРН {_ogrn_like('5', 13)} и ОГРНИП {_ogrn_like('3', 15)}",     # these pass Luhn too
     "р/с 40702810400000012345, к/с 30101810400000000225",
     "р/с 4070 2810 4000 0001 2345",
     "итого 2 876 тыс. руб., +4,8 млн, 1 234 567,89 руб., $1221.50, +2 876 000 руб.",
-    "оборот 4 500 000 000 руб. и 12 000 000 000 токенов",
+    "оборот 4 500 000 000 руб. и 12 000 000 000 токенов, +79 991 234 567 руб.",
     "chat id -1001234567890, user id 5123456789, bot 123456789",
     "203.0.113.23, 127.0.0.1:8080, 192.168.0.1, 198.51.100.0/24",
     "2026-12-10 17:32:33, 10.12.2026, 20261210173233, 1796496407909",
@@ -278,23 +251,17 @@ PERSONAL_KEPT = [
 ]
 
 
-@pytest.mark.parametrize("text, gone, marker", PERSONAL_CUT)
-def test_scrub_cuts_personal_data(text: str, gone: str, marker: str):
-    out = S.scrub(text)
-    assert gone not in out and marker in out, out
-    assert S.scrub(out) == out, "not idempotent"
-
-
 @pytest.mark.parametrize("text", PERSONAL_KEPT)
-def test_scrub_keeps_ordinary_numbers(text: str):
+def test_scrub_leaves_personal_data_and_numbers_alone(text: str):
     assert S.scrub(text) == text
 
 
-def test_a_card_is_decided_by_luhn_and_its_first_digits():
-    wrong = _VISA[:-1] + str((int(_VISA[-1]) + 1) % 10)
-    assert S.scrub(f"n {wrong}") == f"n {wrong}"                 # fails Luhn
-    not_a_card = _card_number("111111111111111")                 # passes Luhn, starts with 1
-    assert S.scrub(f"n {not_a_card}") == f"n {not_a_card}"
+def test_a_rule_with_an_address_and_a_phone_is_stored_as_written(home):
+    conn = _conn(home)
+    body = "Письма слать с info@new-company.ru; звонить +7 (999) 123-45-67; счёт на 89 991 234 567 руб."
+    S.upsert(conn, S.MemoryItem(slug="mail-rule", kind="feedback", title="откуда слать", body=body))
+    assert S.get(conn, "mail-rule").body == body
+    assert "redacted]" not in S.scrub(body)
 
 
 # --------------------------------------------------------------------------- #
