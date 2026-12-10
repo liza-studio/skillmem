@@ -42,6 +42,12 @@ already on this line of code, unreleased, since 0.13.0.
   cut; `sort_key=`, `bypass=`, `tokens:`, `password_policy=` are not.
   In `token: Bearer <key>` the key is cut and the word `Bearer` stays; it
   was the other way round.
+  A rule about passwords is not a password: after a bare colon, a word
+  written as a word with another word after it is a sentence, and
+  `Пароль: никогда не слать в чат` or `password: always from the vault` is
+  stored as written (0.13.0 cut the English one). `password: hunter`,
+  `password=hunter and more`, a quoted value and a word with a digit, a sign
+  or a capital inside it are cut as before.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

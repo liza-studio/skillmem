@@ -91,6 +91,9 @@ _SECRET_ASSIGN_WIDE = _re.compile(
 # `token: Bearer <key>`: the scheme's word is not the value, what follows it is
 _SCHEME_WORD = _re.compile(r"(?i)(?:bearer|basic|token)\Z")
 _AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
+# `Пароль: никогда не слать в чат`: after a colon, a word written as a word
+# and another word after it are a sentence
+_PROSE_AFTER = _re.compile(r"[ \t]+[^\W\d_]+(?![^\s.,;:!?)»…])")
 # --password X, --token X; not another option or a variable's name after it
 _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
@@ -974,9 +977,21 @@ def _scrub_assign(text: str) -> str:
                 continue            # already cut, by the scheme's own rule
             if after:
                 start, end = after.span(1)
+        if start == m.start(4) and _is_prose(m, text):
+            continue
         out += [text[at:start], "[secret redacted]"]
         at = end
     return "".join(out) + text[at:] if out else text
+
+
+def _is_prose(m: _re.Match[str], text: str) -> bool:
+    """The owner's own rule about passwords, not a password: `name: word
+    word …`. Only after a bare colon — `=`, quotes, a digit, a sign or a
+    capital inside the word, or nothing after it, and it is a value."""
+    value = m[4]
+    return (m[2].strip() == ":" and not m[3] and not m[5] and value.isalpha()
+            and (value.islower() or value.istitle())
+            and _PROSE_AFTER.match(text, m.end()) is not None)
 
 
 def _scrub_0_13(text: str) -> str:

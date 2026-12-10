@@ -131,3 +131,48 @@ def test_what_0_13_0_cut_after_a_name_is_still_cut():
                        ("a" * 150 + "-token=abcdef", "=abcdef")]:
         assert S._scrub_0_13(text) != text, text
         _cut(text, gone)
+
+
+# --------------------------------------------------------------------------- #
+# `Пароль: никогда не слать в чат` is a rule, not a password
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text", [
+    "Пароль: никогда не слать в чат",
+    "пароль: только файлом на сервере",
+    "password: always from the vault, never in chat",
+    "Secret: nothing leaves the machine",
+    "token: передавать только файлом.",
+    "- **Пароль:** хранить в keys/, пароль: никому не говорить",
+])
+def test_prose_after_a_name_and_a_colon_is_kept(text: str):
+    assert S.scrub(text) == text
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("password: hunter", "hunter"),                      # nothing after it
+    ("password: correcthorse\nuser: app", "correcthorse"),
+    ("password: hunter # dev only", "hunter"),
+    ("password: hunter2hunter then log in", "hunter2hunter"),
+    ("пароль: qwerty12345 потом сменить", "qwerty12345"),
+    ("password: TrOubadoR and more", "TrOubadoR"),        # not how a word is written
+    ("PASSWORD=hunter psql -h db", "=hunter"),           # an assignment, not a sentence
+    ("password = hunter and more", "hunter"),
+    ('"password": "hunter and more"', '"hunter'),
+    ("password: 'hunter and more'", "'hunter"),
+    ("password: hunter 12345", "hunter"),
+])
+def test_a_value_after_a_colon_is_still_cut(text: str, gone: str):
+    _cut(text, gone)
+
+
+def test_a_rule_about_passwords_is_stored_as_written(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKILLMEM_HOME", str(tmp_path))
+    monkeypatch.setenv("SKILLMEM_STATE_DIR", str(tmp_path / "state" / "skillmem"))
+    monkeypatch.delenv("SKILLMEM_DB", raising=False)
+    conn = S.connect(tmp_path / "memory.db")
+    S.init_schema(conn)
+    body = "Пароль: никогда не слать в чат, только файлом на сервере."
+    S.upsert(conn, S.MemoryItem(slug="no-passwords-in-chat", kind="feedback",
+                                title="пароли", body=body))
+    assert S.get(conn, "no-passwords-in-chat").body == body
