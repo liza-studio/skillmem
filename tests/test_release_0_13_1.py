@@ -707,3 +707,88 @@ def test_files_and_the_owner_at_a_terminal_name_records_as_before(home):
     with pytest.raises(ValueError, match="invalid slug"):
         S.upsert(conn, S.MemoryItem(slug="Плохой", kind="note", title="t", body="b"),
                  surface="http", check_conflicts=False)
+
+
+# --------------------------------------------------------------------------- #
+# step 6: an import beside a recap (`index-failed OperationalError`)
+# --------------------------------------------------------------------------- #
+
+from skillmem import migrate as MG                       # noqa: E402
+
+
+def _memory_dir(path: Path, count: int) -> Path:
+    path.mkdir(parents=True)
+    for i in range(count):
+        (path / f"rule-{i:05d}.md").write_text(
+            f"---\nname: rule-{i:05d}\nmetadata:\n  type: feedback\n---\n\n"
+            f"Rule number {i}: deploy only through the gate, never by hand.\n", encoding="utf-8")
+    return path
+
+
+def test_importing_a_directory_again_writes_nothing(home, tmp_path):
+    conn = _conn(home)
+    source = _memory_dir(tmp_path / "memory", 40)
+    first = MG.import_dir(conn, source)
+    assert (first.inserted, first.updated, first.failed) == (40, 0, [])
+    stamp = S.get(conn, "rule-00007").updated_at
+    conn.execute("UPDATE memory_items SET updated_at = 5 WHERE slug = 'rule-00007'")
+    written = conn.total_changes
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    again = MG.import_dir(conn, source)
+    conn.set_trace_callback(None)
+    assert (again.inserted, again.updated, again.failed) == (0, 40, [])
+    assert conn.total_changes == written, "an unchanged file was written"
+    assert not [s for s in statements if s.lstrip().upper().startswith(
+        ("BEGIN", "INSERT", "UPDATE", "DELETE", "SAVEPOINT"))], "a write lock was asked for"
+    assert S.get(conn, "rule-00007").updated_at == 5 and stamp != 5
+
+    # an edited file, a new one and a removed row are still seen
+    (source / "rule-00003.md").write_text(
+        "---\nname: rule-00003\nmetadata:\n  type: feedback\n---\n\nRewritten.\n", encoding="utf-8")
+    (source / "rule-new.md").write_text("A new rule, with no frontmatter.\n", encoding="utf-8")
+    third = MG.import_dir(conn, source)
+    assert (third.inserted, third.updated, third.failed) == (1, 40, [])
+    assert S.get(conn, "rule-00003").body.strip() == "Rewritten."
+    assert conn.total_changes > written
+
+
+def test_an_import_does_not_hold_the_write_lock_for_the_whole_directory(home, tmp_path):
+    """Two processes on one database: a directory being imported, and a
+    recap's note being indexed with little patience. Before, the import was
+    one transaction and the note waited it out (`index-failed
+    OperationalError`, the note on disk and not in the database)."""
+    db = home / "memory.db"
+    _conn(home).close()
+    source = _memory_dir(tmp_path / "memory", 3000)
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "SKILLMEM_DB": str(db)}
+    driver = ("import sys; from pathlib import Path; "
+              "from skillmem import storage as S, migrate as M; "
+              "c = S.connect(S.default_db_path()); S.init_schema(c); "
+              "print('go', flush=True); "
+              "r = M.import_dir(c, Path(sys.argv[1])); "
+              "print(r.inserted, r.updated, len(r.failed))")
+    importer = subprocess.Popen([sys.executable, "-P", "-c", driver, str(source)],
+                                env=env, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    try:
+        assert importer.stdout.readline().strip() == "go"
+        time.sleep(0.05)                                # inside its first files
+        indexed, during = [], 0
+        while importer.poll() is None or not indexed:
+            note = notes / f"session-2026-12-10-{len(indexed):012x}.md"
+            note.write_text(f"---\nname: {note.stem}\nmetadata:\n  type: note\n---\n\n"
+                            f"## DONE\nrecap number {len(indexed)}\n", encoding="utf-8")
+            running = importer.poll() is None
+            H._index_note(note, patience_ms=400)        # raises what the log called index-failed
+            during += running and importer.poll() is None
+            indexed.append(note.stem)
+            time.sleep(0.02)
+        out, _ = importer.communicate(timeout=60)
+    finally:
+        importer.kill()
+    assert out.split() == ["3000", "0", "0"], out
+    assert during >= 3, f"only {during} notes were indexed while the import ran"
+    have = {r[0] for r in S.connect(db).execute("SELECT slug FROM memory_items")}
+    assert len(have) == 3000 + len(indexed) and set(indexed) <= have

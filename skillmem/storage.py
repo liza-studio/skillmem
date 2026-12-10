@@ -1677,6 +1677,26 @@ def upsert(
     return item
 
 
+def unchanged(conn: sqlite3.Connection, item: MemoryItem, named: set[str]) -> bool:
+    """True when the live row already holds what ``item`` says: its text (as
+    this filter stores it, or as 0.13.0 did) and the fields ``named``. A read:
+    it takes no write lock and waits for none, which is what lets a whole
+    directory be imported again beside other sessions' writes. An archived or
+    deleted row, and a body file that needs repair, are for ``upsert`` to answer."""
+    row = conn.execute("SELECT * FROM memory_items WHERE slug = ?", (item.slug,)).fetchone()
+    if row is None or row["deleted_at"] is not None or row["lifecycle"] == "archived":
+        return False
+    for stored in (scrub, _scrub_0_13):
+        title, body = stored(item.title), stored(item.body)
+        if row["title"] == title and _matches_hash(title, body, row["content_hash"]):
+            break
+    else:
+        return False
+    if any(row[k] != _column(item, k) for k in named):
+        return False
+    return not row["body_path"] or _read_body_file(row["body_path"]) == body
+
+
 def upsert_skill(conn: sqlite3.Connection, item: MemoryItem, **kw: Any) -> MemoryItem:
     """``upsert`` for a learned skill: every learn surface (CLI, MCP, HTTP)
     comes through here, and a slug holding another kind is refused. The verb
