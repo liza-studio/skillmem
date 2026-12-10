@@ -335,6 +335,18 @@ under the write lock, …), the function that enforces each, and their status at
 release. `tests/properties/` checks them. What is still open is listed under "Known issues" in
 the [CHANGELOG](CHANGELOG.md).
 
+### What the secret filter does not catch
+
+What is stored, and what a hook passes on, goes through a filter that cuts secrets of a
+recognisable form: API keys and tokens by their prefix, private key blocks, `Authorization`
+values, the password in `scheme://user:password@host`, and the value after a name such as
+`DB_PASSWORD=`, `"token": "…"` or `--password …`. It is a net, not a guarantee. In particular,
+**a password made of plain words after `password:` is not caught**: `password: correct horse
+battery staple` is stored as written (0.13.0 cut its first word), because a sentence after the
+name — `password: always from the vault`, `Пароль: никогда — только файлом` — is the owner's own
+rule and is not cut. Personal data (e-mail addresses, phone numbers, amounts) is not cut either.
+Do not paste a secret into a record; wrap what must not be stored in `<private>…</private>`.
+
 ### What `verify` checks
 
 `skillmem verify` checks that the history still in the database hangs together and that body

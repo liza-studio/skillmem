@@ -91,9 +91,12 @@ _SECRET_ASSIGN_WIDE = _re.compile(
 # `token: Bearer <key>`: the scheme's word is not the value, what follows it is
 _SCHEME_WORD = _re.compile(r"(?i)(?:bearer|basic|token)\Z")
 _AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
-# `Пароль: никогда не слать в чат`: after a colon, a word written as a word
-# and another word after it are a sentence
-_PROSE_AFTER = _re.compile(r"[ \t]+[^\W\d_]+(?![^\s.,;:!?)»…])")
+# `Пароль: никогда — только файлом`, `password: always from the vault`: after a
+# colon, a word written as a word and more of the sentence after it. A
+# password made of plain words is not told from a sentence and passes too:
+# the owner's decision, 0.13.1 — his rules are not to be cut.
+_PROSE_WORD = _re.compile(r"([^\W\d_]+)[.:!?…]*\Z")
+_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«]?[^\W\d_]")
 # where the secret is kept, not the secret: ${VAR}, $VAR, $(cmd), {{ var }},
 # os.environ[…], os.getenv(…), process.env.X, !secret name
 _REFERENCE = _re.compile(
@@ -993,12 +996,14 @@ def _scrub_assign(text: str) -> str:
 
 
 def _is_prose(m: _re.Match[str], text: str) -> bool:
-    """The owner's own rule about passwords, not a password: `name: word
-    word …`. Only after a bare colon — `=`, quotes, a digit, a sign or a
-    capital inside the word, or nothing after it, and it is a value."""
-    value = m[4]
-    return (m[2].strip() == ":" and not m[3] and not m[5] and value.isalpha()
-            and (value.islower() or value.istitle())
+    """A sentence after the name, not a value: `Пароль: никогда — только
+    файлом`, `password: always from the vault`. Only after a bare colon, only
+    a word written as a word, and only with the sentence going on after it —
+    `=`, quotes, a digit or a sign in the word, mixed case, or nothing after
+    it, and it is a value."""
+    word = _PROSE_WORD.match(m[4])
+    return (word is not None and m[2].strip() == ":" and not m[3] and not m[5]
+            and (word[1].islower() or word[1].istitle() or word[1].isupper())
             and _PROSE_AFTER.match(text, m.end()) is not None)
 
 

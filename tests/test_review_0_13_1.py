@@ -140,10 +140,25 @@ def test_what_0_13_0_cut_after_a_name_is_still_cut():
 @pytest.mark.parametrize("text", [
     "Пароль: никогда не слать в чат",
     "пароль: только файлом на сервере",
+    "Пароль: никогда — только файлом",
+    "Пароль: никогда, только файлом",
+    "Пароль: никогда; только файлом",
+    "Пароль: никогда - только файлом",
+    "пароль: никому. Только файлом на сервере",
+    "Пароль: хранить (в keys/), в чат не слать",
+    "ПАРОЛЬ: НИКОГДА не слать в чат",
+    "password: always from the vault",
     "password: always from the vault, never in chat",
+    "Password: never — only as a file on the server",
     "Secret: nothing leaves the machine",
     "token: передавать только файлом.",
+    "secret: хранить в keys/",
     "- **Пароль:** хранить в keys/, пароль: никому не говорить",
+    # the owner's decision of 10.12: a password made of plain words is not
+    # told from a sentence — 0.13.0 cut the first word of these
+    "password: correct horse battery staple",
+    "wifi password: sunflower and login admin",
+    "Password: Sunshine для стенда",
 ])
 def test_prose_after_a_name_and_a_colon_is_kept(text: str):
     assert S.scrub(text) == text
@@ -156,11 +171,19 @@ def test_prose_after_a_name_and_a_colon_is_kept(text: str):
     ("password: hunter2hunter then log in", "hunter2hunter"),
     ("пароль: qwerty12345 потом сменить", "qwerty12345"),
     ("password: TrOubadoR and more", "TrOubadoR"),        # not how a word is written
+    ("password: correct-horse-battery-staple and more", "correct-horse"),
     ("PASSWORD=hunter psql -h db", "=hunter"),           # an assignment, not a sentence
     ("password = hunter and more", "hunter"),
     ('"password": "hunter and more"', '"hunter'),
     ("password: 'hunter and more'", "'hunter"),
     ("password: hunter 12345", "hunter"),
+    ("пароль: солнышко", "солнышко"),
+    ("пароль: солнышко\nлогин: app", "солнышко"),
+    ("пароль: солнышко 12345", "солнышко"),
+    ("пароль: Солнышко2026 потом сменить", "Солнышко2026"),
+    ("пароль: сОлНышКо потом сменить", "сОлНышКо"),
+    ("пароль = солнышко и ещё", "солнышко"),
+    ("пароль: 'солнышко и ещё'", "'солнышко"),
 ])
 def test_a_value_after_a_colon_is_still_cut(text: str, gone: str):
     _cut(text, gone)
