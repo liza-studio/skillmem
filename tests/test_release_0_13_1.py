@@ -1024,6 +1024,59 @@ def test_work_after_the_models_note_is_added_below_it(worked, monkeypatch):
     assert f"model_transcript_bytes: {read}\n" in note
 
 
+def _shown_after(env: dict, monkeypatch, recap: str) -> tuple[str, str]:
+    """The note, and what the next session is shown of it: a model's recap
+    with the work done after it below."""
+    _fake_model(monkeypatch, recap)
+    _hook(env, "session-recap", hook_event_name="SessionEnd")
+    _more(env, f"откати вчерашний релиз, ключ {LEAK}")
+    _hook(env, "session-recap", hook_event_name="Stop")
+    note = _note_text(env)
+    assert H._AFTER_RECAP in note
+    return note, _hook(env, "session-history")
+
+
+def test_the_next_session_is_shown_what_came_after_a_long_recap(worked, monkeypatch):
+    """Review, round 4: the next session was shown the note's first 600
+    characters, so below a long recap the part about the work done after it
+    was on disk and in the index, and not in what the session read."""
+    recap = "## DECISIONS\nreload, not restart.\n" + "\n".join(
+        f"- decision {i}: " + "x" * 60 for i in range(40))
+    note, shown = _shown_after(worked, monkeypatch, recap)
+    assert len(note.split(H._AFTER_RECAP)[0]) > 2000
+    assert "reload, not restart." in shown and "- decision 0: " in shown    # its beginning
+    assert "- decision 39: " not in shown
+    assert shown.count("AFTER THIS RECAP (mechanical)") == 1
+    after = shown.split("AFTER THIS RECAP (mechanical)")[1]
+    assert "откати вчерашний релиз" in after           # what was asked after the recap
+    assert "_Mechanical recap" not in after            # the heading has said so
+    assert not any(secret in shown for secret in SECRETS)
+    # no longer than a note was shown before
+    assert len(H._history_excerpt(note.split("\n---\n", 1)[1])) <= 600
+
+
+def test_a_short_recap_with_work_after_it_is_shown_as_it_was(worked, monkeypatch):
+    note, shown = _shown_after(worked, monkeypatch,
+                               "## DECISIONS\nreload, not restart.\n" + "x" * 120)
+    assert "reload, not restart." in shown and "AFTER THIS RECAP (mechanical)" in shown
+    assert "откати вчерашний релиз" in shown
+
+
+@pytest.mark.parametrize("body", [
+    "", "short", "y" * 5000, "## DONE\n" + "line\n" * 400,
+    "z" * 5000 + "\n## AFTER THIS RECAP (mechanical)\n" + "w" * 5000,
+    "## AFTER THIS RECAP (mechanical)\n" + "w" * 5000,
+    "a\n## AFTER THIS RECAP (mechanical)",
+])
+def test_what_is_shown_of_a_note_is_never_longer_than_it_was(body):
+    shown = H._history_excerpt(body)
+    assert len(shown) <= 600
+    if "AFTER THIS RECAP" not in body:
+        assert shown == body[:600]
+    elif len(body) > 600:
+        assert "## AFTER THIS RECAP (mechanical)" in shown
+
+
 def test_a_models_note_with_nothing_after_it_stands_and_is_rate_limited(worked, monkeypatch):
     calls = _fake_model(monkeypatch, "## DECISIONS\nreload, not restart.\n" + "x" * 120)
     _hook(worked, "session-recap", hook_event_name="SessionEnd")

@@ -24,7 +24,9 @@ since 0.13.0.
   mechanical one: when the session goes on after it, what was done since is
   added below the model's text, under `## AFTER THIS RECAP (mechanical)`,
   rewritten as the session goes on, and the model's next recap replaces
-  both. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on Stop, as
+  both. The next session is shown the beginning of both parts, within the
+  same 600 characters a note had before: below a long recap the added part
+  is no longer cut off. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on Stop, as
   through 0.13.0; a final recap that finds every slot busy then leaves the
   mechanical note, where 0.13.0 ran without a slot.
 - **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,

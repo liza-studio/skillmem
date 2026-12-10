@@ -1863,6 +1863,23 @@ def _matching_files(directory: Path, pattern: str) -> list[Path]:
             if fnmatchcase(_filename_key(p.name), _filename_key(pattern)) and p.is_file()]
 
 
+def _history_excerpt(body: str, limit: int = 600) -> str:
+    """What the next session is shown of a note: its beginning. Of a note
+    with a part added below the model's recap, the beginning of both: what
+    the session did last is under the recap, however long the recap is."""
+    head, mark, later = ("\n" + body).partition("\n" + _AFTER_RECAP)
+    if not mark or len(body) <= limit:
+        return body[:limit]
+    # the heading has said that no model read this part
+    later = "\n".join(l for l in later.splitlines()
+                      if l.strip() and not l.startswith("_Mechanical recap"))
+    tail = f"{_AFTER_RECAP}\n{later}"[:limit * 2 // 5].rstrip()
+    head = head.strip()
+    if len(head) + 1 + len(tail) <= limit:
+        return f"{head}\n{tail}".strip()
+    return head[:limit - len(tail) - 2].rstrip() + "…\n" + tail
+
+
 @hook_group.command("session-history")
 def session_history() -> None:
     """Top-3 freshest session-*.md from project memory → "where we left off" context."""
@@ -1891,7 +1908,7 @@ def session_history() -> None:
         body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)
         # a note written before 0.13.1 is on disk as the model wrote it
         body = S.scrub(body)
-        body = "\n".join(l for l in body.splitlines() if l.strip())[:600]
+        body = _history_excerpt("\n".join(l for l in body.splitlines() if l.strip()))
         if body:
             sections += f"\n\n### [{f.stem}] origin=derived\n{body}…"
     if not sections:
