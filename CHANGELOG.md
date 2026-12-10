@@ -36,7 +36,10 @@ already on this line of code, unreleased, since 0.13.0.
   mail from info@…" is the owner's own text.
 - **The filter after a review of the whole release.** A name in quotes is a
   name: `{"password": "…"}`, `'DB_PASSWORD': '…'`, `'api_key' => '…'` and
-  `password := …` are cut.
+  `password := …` are cut. A name may begin with anything and is read in
+  either case: `PGPASSWORD=`, `MYSQL_PWD=`, `clientSecret=`, `accessToken`,
+  `SMTP_PASS=`, `aws_secret_access_key =`, `secret_key=`, `private_key:` are
+  cut; `sort_key=`, `bypass=`, `tokens:`, `password_policy=` are not.
 - **Records already stored are not rewritten by the wider filter.** A record
   given again word for word (its file imported again, its own text sent back)
   is compared as 0.13.0 stored it: hash and approval stay. Other text is a

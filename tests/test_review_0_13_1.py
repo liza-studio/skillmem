@@ -49,3 +49,52 @@ def test_a_name_after_an_ordinary_one_is_still_seen():
     """`note: password=…` — the first name's value is not skipped over."""
     _cut("note: password=hunter2hunter", "hunter2hunter")
     _cut("a=token=abc123def456", "abc123def456")
+
+
+# --------------------------------------------------------------------------- #
+# names: a prefix with no separator, camelCase, *_pass, lower-case *_key
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text, gone", [
+    ("PGPASSWORD=hunter2hunter psql -h db", "hunter2hunter"),
+    ("MYSQL_PWD=hunter2hunter mysql", "hunter2hunter"),
+    ("aws_secret_access_key = wJalrXUtnFEMIK7MDENG", "wJalrXUtnFEMIK7MDENG"),
+    ("secret_key=abcdef123456", "abcdef123456"),
+    ("private_key: abcdef123456", "abcdef123456"),
+    ("access_key=abcdef123456", "abcdef123456"),
+    ("signing-key: abcdef123456", "abcdef123456"),
+    ("SMTP_PASS=hunter2hunter", "hunter2hunter"),
+    ("DB_PASS=hunter2hunter", "hunter2hunter"),
+    ("db_pass: hunter2hunter", "hunter2hunter"),
+    ('"accessToken": "abc123def456"', "abc123def456"),
+    ("clientSecret=abc123def456", "abc123def456"),
+    ("apiKey: abc123def456", "abc123def456"),
+    ("spring.datasource.password=hunter2hunter", "hunter2hunter"),
+    ("x-api-key: abc123def456", "abc123def456"),
+    ("dbpassword=hunter2hunter", "hunter2hunter"),
+])
+def test_scrub_cuts_by_name(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text", [
+    "sort_key=created_at and primary_key=user_id",
+    "sortKey: created_at, partitionKey: tenant_id, cache_key=user:42:profile",
+    "bypass=enabled-always, compass: north-east",
+    "pass: 3428/3436, passed=3428/3436",
+    "tokens: 12345678, max_tokens=12345678, tokenizer=cl100k_base",
+    "passwordless: enabled, password_policy=strict-mode, token_count=12345678",
+    "monkey: banana1, keyboard=qwerty-us, turkey: roasted",
+    "secrets: vault-only, passwords: rotated-monthly",
+])
+def test_scrub_keeps_by_name(text: str):
+    assert S.scrub(text) == text
+
+
+def test_a_long_name_costs_no_more_than_a_short_one():
+    import time
+    for unit in ("pass_", "_key", "token", "aPassword", "secret-"):
+        text = unit * (300_000 // len(unit))
+        t0 = time.perf_counter()
+        S.scrub(text)
+        assert time.perf_counter() - t0 < 2.0, unit

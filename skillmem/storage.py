@@ -72,13 +72,17 @@ _PEM_BODY_CHARS = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 _TOKEN_PREFIX = _re.compile(
     r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsur]_[A-Za-z0-9]{30,}"
     r"|xox[abeprs]-[A-Za-z0-9\-]{10,}|hf_[A-Za-z0-9]{20,})")
-# GITHUB_TOKEN=, db_password=, CLIENT_SECRET=, OPENAI_API_KEY=, пароль: — the
-# name may carry a prefix (`\b` does not fall between `_` and a letter, which
-# is how these passed _SECRET_ASSIGN). `*_KEY` only in capitals, as the
-# environment writes it: `sort_key=created_at` is not a secret.
+# GITHUB_TOKEN=, db_password=, PGPASSWORD=, clientSecret=, SMTP_PASS=, пароль: —
+# the name ends in a secret's word and may begin with anything (`\b` does not
+# fall between `_` and a letter, which is how these passed _SECRET_ASSIGN).
+# The prefix is bounded: a run is read once, from its start. A key is a
+# secret by its kind (`secret_key`, `apiKey`) or in capitals, as the
+# environment writes it: `sort_key=created_at` is not one. `pass` is a word of
+# its own after `_` or `-`: `bypass=` is not a password.
 _SECRET_ASSIGN_WIDE = _re.compile(
-    r"""(?i)(?<![A-Za-z0-9_\-])"""
-    r"""((?:[A-Za-z0-9]+[_\-])*(?:password|passwd|pwd|secret|token|api[_\-]?key|пароль)"""
+    r"""(?i)(?<![\w\-])"""
+    r"""([\w\-]{0,80}?(?:password|passwd|pwd|secret|token|пароль|[_\-]pass"""
+    r"""|(?:api|secret|private|access|auth|signing|encryption)[_\-]?key)"""
     r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
     # "password": "…" in JSON, 'password': '…' in a dict, 'password' => '…'
     r"""(["']?\s*(?::=|=>|[:=])\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
