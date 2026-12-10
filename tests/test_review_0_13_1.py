@@ -767,3 +767,209 @@ def test_scrub_twice_is_scrub_once_on_random_lines():
         if S.scrub(once) != once:
             bad.append((text, once, S.scrub(once)))
     assert not bad, (len(bad), bad[:3])
+
+
+# --------------------------------------------------------------------------- #
+# round 6. The measure again, on the lines the standing checks did not have:
+# the time on headers one inside another; a value with a note beside it is
+# not a sentence; a rule inside markup is stored as written. What the checks
+# allow is written here, not read from the code under test.
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("make", [
+    lambda n: "Authorization:(" * (n // 15),
+    lambda n: "(Authorization:" * (n // 15),
+    lambda n: "authorization:" * (n // 14) + "token=",
+    lambda n: "os.environ[authorization:" * (n // 25),
+    lambda n: "Authorization:(" * (n // 16) + "required" + ")" * (n // 16),
+    lambda n: "Authorization:required." * (n // 23),
+    lambda n: "Authorization:${" * (n // 16),
+    lambda n: ("Authorization:(" * 16 + " ") * (n // 241),
+])
+def test_scrub_time_is_linear_on_headers_one_inside_another(make):
+    """`Authorization:(` 5000 times took 10 s and four times that for each
+    doubling: a value that was kept was searched again from its start."""
+    import time
+    S.scrub(make(1000))
+
+    def best(n: int) -> float:
+        times = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            S.scrub(make(n))
+            times.append(time.perf_counter() - t0)
+        return min(times)
+
+    quarter, half = best(20_000), best(40_000)
+    assert half < 0.5, f"{half:.2f}s"
+    assert half < max(0.02, quarter * 3.2), (quarter, half)
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("password: abcdef **x1**", "abcdef"),
+    ("password: hunterhunter [prod]", "hunterhunter"),
+    ("password: letmein `Zx9qLm2pRt7v`", "letmein"),
+    ("password: letmein (x1)", "letmein"),
+    ("password: huntersecret abc123def456", "huntersecret"),
+    ("пароль: qwertyu Zx9!", "qwertyu"),
+    ("password: abcdef** x1", "abcdef"),
+    ("password: abcdef** more", "abcdef"),
+    ("password: abcdef) more", "abcdef"),
+])
+def test_a_value_with_a_note_beside_it_is_not_a_sentence(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text", [
+    "**Пароль: никогда** — только файлом",
+    "**password: always** from the vault",
+    "- **Пароль: никогда.** Только файлом.",
+    "_password: never_ in chat",
+    "`password: always` from the vault",
+    "«Пароль: никогда» — только файлом",
+    "(password: always) from the vault",
+    "**Пароль: никогда — только файлом**",
+    "Пароль: никогда — только файлом",
+    "Пароль: никогда, только файлом",
+    "password: always from the vault",
+    "password: correct horse battery staple",
+    "password: never **in chat**",
+])
+def test_a_rule_about_the_password_is_stored_as_written_inside_markup(text: str):
+    assert S.scrub(text) == text
+
+
+import re as _re_t
+
+# 0.13.0's own rule, written out: the check does not ask the code under test
+# what 0.13.0 cut, nor what may be left
+_ASSIGN_0_13 = _re_t.compile(
+    r"""(?i)\b(password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token)\b"""
+    r"""(\s*[:=]\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""")
+_LETTERS = _re_t.compile(r"[^\W\d_]+")
+_NAME_0_13 = _re_t.compile(r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token)[:=]")
+
+
+def _allowed_to_stay(m, text: str) -> bool:
+    """The owner's exceptions: a sentence after a bare colon — a word written
+    as a word and after it one more word of letters; markup that closes after
+    the first word opened before the name; a reference to where the secret is
+    kept; the scheme's word, when a key after it is gone."""
+    value = m[4]
+    if value.lower() in ("bearer", "basic", "token"):
+        return True
+    if value.startswith(("${", "$(", "{{", "os.environ", "os.getenv", "process.env.", "!secret")):
+        return True
+    if value.startswith("$") and value[1:].replace("_", "").isalnum() and value[1:].isupper():
+        return True
+    if _NAME_0_13.fullmatch(value) and _re_t.match(r"""\s*["']?[^\s"',;]{6}""", text[m.end():]):
+        return True             # a name with a value of its own after it
+    if m[2].strip() != ":" or m[3] or m[5]:
+        return False
+    word = value.rstrip(".:!?…")
+    close = word[len(word.rstrip("*`_~»)")):]
+    word = word[:len(word) - len(close)].rstrip(".:!?…")
+    opener = close[::-1].replace("»", "«").replace(")", "(")
+    if close and not text[:m.start()].endswith(opener):
+        return False
+    if not (_LETTERS.fullmatch(word) and (word.islower() or word.istitle() or word.isupper())):
+        return False
+    rest = text[m.end():]
+    if rest[:1] in (",", ";"):
+        rest = rest[1:]
+    if rest[:1] not in (" ", "\t"):
+        return False
+    rest = rest.lstrip(" \t")
+    if rest[:1] in ("—", "–", "-") and rest[1:2] in (" ", "\t"):
+        rest = rest[1:].lstrip(" \t")
+    rest = rest.lstrip("(«*`_~")
+    more = _LETTERS.match(rest)
+    after = rest[more.end():more.end() + 1] if more else ""
+    return more is not None and not (after.isalnum() or after == "_")
+
+
+def _left_against_0_13(text: str) -> tuple[int, list[str]]:
+    base, now = S._scrub_blocks_0_13(text), S.scrub(text)
+    checked, left = 0, []
+    for m in _ASSIGN_0_13.finditer(base):
+        value = m[4]
+        if "redacted]" in value or value.endswith("[secret"):
+            continue
+        checked += 1
+        if value not in now or now.count(value) < text.count(value):
+            continue
+        if not _allowed_to_stay(m, base):
+            left.append(value)
+    return checked, left
+
+
+@pytest.mark.parametrize("seed", [11, 12, 13])
+def test_what_0_13_cut_is_cut_and_the_check_is_its_own(seed: int):
+    checked, bad = 0, []
+    for text in _random_assignments(seed, 20_000):
+        count, left = _left_against_0_13(text)
+        checked += count
+        if left:
+            bad.append((text, left))
+    assert checked > 15_000, checked
+    assert not bad, (len(bad), bad[:5])
+
+
+_KEY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+
+
+@pytest.mark.parametrize("text", [
+    "secret: -----BEGIN RSA PRIVATE KEY-----\n" + _KEY + "\n" + _KEY,
+    "token=-----BEGIN PRIVATE KEY-----\n" + _KEY,
+    'secret: "-----BEGIN PRIVATE KEY-----\\n' + _KEY + "\\n" + _KEY,
+    _KEY + "\n" + _KEY + "\nsecret=-----END PRIVATE KEY-----",
+])
+def test_a_key_after_a_name_goes_with_its_marker(text: str):
+    out = S.scrub(text)
+    assert _KEY not in out and _KEY[:24] not in out, out
+    assert S.scrub(out) == out
+
+
+def test_a_marker_after_a_name_with_no_key_is_cut_as_0_13_cut_it():
+    assert "-----BEGIN" not in S.scrub("password: -----BEGIN and more")
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("Authorization: Zm9vYmFyMTIz[note", "Zm9vYmFyMTIz"),
+    ("Authorization: Zm9vYmFyMTIz[secret", "Zm9vYmFyMTIz"),
+])
+def test_a_value_that_is_cut_leaves_its_mark(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("password: token: abc123def456", "abc123def456"),
+    ("password: token: hunter", "hunter"),
+    ("token: Bearer password: abc123def456", "abc123def456"),
+])
+def test_a_name_after_a_name_is_a_name(text: str, gone: str):
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("TOKEN:hunter2--db_password: a.b.c.d", "hunter2"),
+    ("pwd: qwertyuiopas-SECRET_KEY= x", "qwertyuiopas"),
+    ("token=changeme__pwd= p4ss", "changeme"),
+    ("password: secret: more", "secret:"),
+    ("password: hunter: abc", "hunter"),
+])
+def test_a_value_glued_to_a_name_is_still_a_value(text: str, gone: str):
+    assert gone not in S._scrub_0_13(text)
+    _cut(text, gone)
+
+
+@pytest.mark.parametrize("text", [
+    "secret_key:=Zx9qLm2pRt7v", "$auth_token:=**a.b.c.d&", "Пароль:=hunter2hunter and",
+    "'api_key' => 'Zx9qLm2pRt7v'", "password: Basic hellotoken: QUJDAuthorization: ",
+    "password: hellotoken: QUJD1234", "token: token: token: token: \r\n",
+    "%auth_token:=token a.b.c.d?@host", "DB_PASSWORD:=Token a.b.c.d$", "my_pwd:=Basic qwertyuiopas -H",
+])
+def test_scrub_twice_is_scrub_once_after_a_walrus_and_a_name(text: str):
+    once = S.scrub(text)
+    assert once != text and S.scrub(once) == once
+    assert ":=" not in text or ":=" in once

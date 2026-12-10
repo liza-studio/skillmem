@@ -91,8 +91,10 @@ _SECRET_ASSIGN_WIDE = _re.compile(
     r"""|(?:api|secret|private|access|auth|signing|encryption)[_\-]?key)"""
     r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
     # "password": "…" in JSON, 'password': '…' in a dict, 'password' => '…'
-    r"""(["']?\s*(?::=|=>|[:=])\s*)(["']?)(?!\[[a-z\-]+ redacted\])"""
-    r"""([^\s"',;]{6,}|(?:basic|token)(?=[ \t]+[^\s"',;]{8}))(["']?)""",
+    # `:=` is read whole or not at all: scrubbing `name:=[secret redacted]`
+    # again does not take `=[secret` for a value
+    r"""(["']?\s*(?::=|=>|:(?!=)|=(?!>))\s*)(["']?)(?!\[[a-z\-]+ redacted\])"""
+    r"""([^\s"',;]{6,}|(?:basic|token)(?=[ \t]+(?:[^\s"',;]{8}|\[[a-z\-]+ redacted\])))(["']?)""",
 )
 # `token: Bearer <key>`: the scheme's word is not the value, what follows it is
 _SCHEME_WORD = _re.compile(r"(?i)(?:bearer|basic|token)\Z")
@@ -101,8 +103,18 @@ _AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
 # colon, a word written as a word and more of the sentence after it. A
 # password made of plain words is not told from a sentence and passes too:
 # the owner's decision, 0.13.1 — his rules are not to be cut.
-_PROSE_WORD = _re.compile(r"([^\W\d_]+)[.:!?…]*\Z")
-_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«*`_~\[]{0,3}[^\W\d_]")
+# The sentence goes on with a whole word of letters: `abcdef **x1**` and
+# `hunterhunter [prod]` are a value and a note beside it. Markup may close
+# after the first word when it opened before the name: `**Пароль: никогда**`.
+_PROSE_WORD = _re.compile(r"([^\W\d_]+)[.!?…]*([*`_~»)]{0,3})[.!?…]*\Z")
+_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«*`_~]{0,3}[^\W\d_]+(?!\w)")
+_PROSE_OPENER = str.maketrans("»)", "«(")
+# `password: token: <key>`: what stands after the name is a name itself, with
+# a value of its own after it. 0.13.0 cut the second name and left the key.
+_NAME_AS_VALUE = _re.compile(
+    r"""(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token|пароль)"""
+    r"""(?::=|=>|[:=])\Z""")
+_VALUE_AHEAD = _re.compile(r"""\s*["']?[^\s"',;]{6}""")
 # where the secret is kept, not the secret: ${VAR}, $VAR, $(cmd), {{ var }},
 # os.environ[…], os.getenv(…), process.env.X, !secret name
 _REFERENCE = _re.compile(
@@ -124,6 +136,7 @@ _BEFORE_WORD, _AFTER_WORD = "*`_~«([", frozenset(".:!?…*`_~»")
 _IN_BRACKETS = frozenset("_|.:-")
 # `Authorization: password="…"`: what follows the header is a name of its own
 _MARK_HEAD = _re.compile(r"\[[a-z\-]{1,20}\Z")       # `[secret` of `[secret redacted]`
+_AUTH_KEPT_MAX = 256
 _NAMED_TAIL = _re.compile(
     r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token)\s*[:=]\Z")
 # `Authorization: token <key>` (GitHub, DRF), `Authorization: Basic user:pass`:
@@ -1030,10 +1043,17 @@ def _auth_value(m: _re.Match[str]) -> str:
     mark = _MARK_HEAD.search(value, max(0, len(value) - 24))
     if mark and m.string.startswith(" redacted]", m.end()):
         value = value[:mark.start()]    # it ends where a value was cut before
-    if not value or _REFERENCE.match(value) or _plain_word(value):
+    else:
+        mark = None
+    if not value:
         return m[0]
-    if _NAMED_TAIL.search(value, max(0, len(value) - 16)):
-        return m[0]                 # the value is past it: the rule of names takes it
+    # A kept value is searched again from its start (see _scrub_auth), so
+    # only a short one is kept: no word, reference or name is this long.
+    if len(value) <= _AUTH_KEPT_MAX:
+        if _REFERENCE.match(value) or _plain_word(value):
+            return m[0]
+        if _NAMED_TAIL.search(value, max(0, len(value) - 16)):
+            return m[0]             # the value is past it: the rule of names takes it
     return m[1] + ("" if mark else "[secret redacted]") + m[2][len(value):]
 
 
@@ -1168,10 +1188,15 @@ def _scrub_named(text: str, pattern: _re.Pattern[str], scheme: bool = True) -> s
         # name inside a cut is not read as a name, nor is what follows it lost
         pos = max(m.end(), pos + 1)
         start, end = m.span(4)
+        if m[4][-1] in ":=" and _NAME_AS_VALUE.match(m[4]) and _VALUE_AHEAD.match(text, m.end()):
+            pos = start             # read as a name, whatever is cut after it
+            continue
         if _SCHEME_WORD.match(m[4]):
             if not scheme:
                 continue
             after = _AFTER_SCHEME.match(text, end)
+            if after and after[1].endswith(":") and _plain_word(after[1]):
+                continue            # a name or a word before a colon: not the key
             if after and after[1].startswith("["):
                 continue            # already cut, by the scheme's own rule
             if after and _REFERENCE.match(after[1]):
@@ -1181,6 +1206,8 @@ def _scrub_named(text: str, pattern: _re.Pattern[str], scheme: bool = True) -> s
                 start, end = after.span(1)
         if start == m.start(4) and (_REFERENCE.match(m[4]) or _is_prose(m, text)):
             continue
+        if not scheme and _PEM_HALF.match(text, start):
+            continue                # half a key after the name: its own rule takes it whole
         if (_MARK_HEAD.search(text, max(start, end - 24), end)
                 and text.startswith(" redacted]", end)):
             end += len(" redacted]")    # the run ends in a cut made before: one mark
@@ -1197,6 +1224,10 @@ def _is_prose(m: _re.Match[str], text: str) -> bool:
     `=`, quotes, a digit or a sign in the word, mixed case, or nothing after
     it, and it is a value."""
     word = _PROSE_WORD.match(m[4])
+    if word is not None and word[2]:
+        opener = word[2][::-1].translate(_PROSE_OPENER)
+        if not (text.endswith(opener, 0, m.start(1)) or m[1].startswith(opener)):
+            return False
     return (word is not None and m[2].strip() == ":" and not m[3] and not m[5]
             and (word[1].islower() or word[1].istitle() or word[1].isupper())
             and _PROSE_AFTER.match(text, m.end()) is not None)
