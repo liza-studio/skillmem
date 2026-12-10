@@ -208,3 +208,90 @@ def test_a_new_record_is_stored_filtered(home):
     S.upsert(conn, S.MemoryItem(slug="fresh", kind="note", title="db url",
                                 body="use postgres://app:p4ssw0rd@db.internal/x"))
     assert S.get(conn, "fresh").body == "use postgres://app:[secret redacted]@db.internal/x"
+
+
+# --------------------------------------------------------------------------- #
+# H2: personal data (its own commit: revert it if it cuts what it should not)
+# --------------------------------------------------------------------------- #
+
+def _luhn_digit(head: str) -> str:
+    total = sum(n if i % 2 else (n * 2 - 9 if n > 4 else n * 2)
+                for i, n in enumerate(int(c) for c in reversed(head)))
+    return str(-total % 10)
+
+
+def _card_number(head: str) -> str:
+    return head + _luhn_digit(head)
+
+
+def _ogrn_like(first: str, length: int) -> str:
+    """Digits valid both as an OGRN (13) or OGRNIP (15) and by Luhn."""
+    for n in range(10_000):
+        head = f"{first}{n:0{length - 2}d}"
+        number = head + str(int(head) % (length - 2) % 10)
+        if _luhn_digit(number[:-1]) == number[-1]:
+            return number
+    raise AssertionError("none found")
+
+
+_VISA = _card_number("411111111111111")            # 4111 1111 1111 1111
+_MIR = _card_number("220012345678901")
+_AMEX = _card_number("37828224631000")
+
+PERSONAL_CUT = [
+    ("write to ivan.petrov@example.com today", "ivan.petrov@example.com", "[email redacted]"),
+    ("почта: Info+tenders@new-company.ru.", "Info+tenders@new-company.ru", "[email redacted]"),
+    ("<a@b.io>", "a@b.io", "[email redacted]"),
+    ("call +7 (999) 123-45-67 after six", "+7 (999) 123-45-67", "[phone redacted]"),
+    ("тел. +79991234567", "+79991234567", "[phone redacted]"),
+    ("тел. 8 (999) 123-45-67", "8 (999) 123-45-67", "[phone redacted]"),
+    ("тел. 89991234567.", "89991234567", "[phone redacted]"),
+    ("tg +351 963 599 550", "+351 963 599 550", "[phone redacted]"),
+    ("us +1-202-555-0143", "+1-202-555-0143", "[phone redacted]"),
+    (f"карта {_VISA}", _VISA, "[card redacted]"),
+    (f"карта {_VISA[:4]} {_VISA[4:8]} {_VISA[8:12]} {_VISA[12:]}", _VISA[4:8] + " " + _VISA[8:12],
+     "[card redacted]"),
+    (f"card {_VISA[:4]}-{_VISA[4:8]}-{_VISA[8:12]}-{_VISA[12:]}", _VISA[12:], "[card redacted]"),
+    (f"мир {_MIR}", _MIR, "[card redacted]"),
+    (f"amex {_AMEX}", _AMEX, "[card redacted]"),
+]
+
+# What a working memory is full of. None of it is personal data by this filter.
+PERSONAL_KEPT = [
+    "tokens: 12345678",
+    "ИНН 7707083893, ИНН 500100732259, КПП 770701001, БИК 044525225",
+    "ОГРН 1027700132195, ОГРНИП 304500116000157",
+    f"ОГРН {_ogrn_like('5', 13)} и ОГРНИП {_ogrn_like('3', 15)}",     # these pass Luhn too
+    "р/с 40702810400000012345, к/с 30101810400000000225",
+    "р/с 4070 2810 4000 0001 2345",
+    "итого 2 876 тыс. руб., +4,8 млн, 1 234 567,89 руб., $1221.50, +2 876 000 руб.",
+    "оборот 4 500 000 000 руб. и 12 000 000 000 токенов",
+    "chat id -1001234567890, user id 5123456789, bot 123456789",
+    "203.0.113.23, 127.0.0.1:8080, 192.168.0.1, 198.51.100.0/24",
+    "2026-12-10 17:32:33, 10.12.2026, 20261210173233, 1796496407909",
+    "commit 4f6ed76a1b2c3d4e5f60718293a4b5c6d7e8f901, session 1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+    "id 12345678-1234-1234-1234-123456789012",
+    "ssh work@build-host, root@203.0.113.23, git@github.com:org/repo.git",
+    "icon logo@2x.png, pip install pkg@1.2.3, @pytest.mark.parametrize, npm i @scope/pkg@4.5.6",
+    "v0.13.1, 3265 passed, 8 skipped, 484.41s, 8 800 рублей, 8 999 руб.",
+    "версия 8.12.345.67.89 и +4,7 п. п.",
+]
+
+
+@pytest.mark.parametrize("text, gone, marker", PERSONAL_CUT)
+def test_scrub_cuts_personal_data(text: str, gone: str, marker: str):
+    out = S.scrub(text)
+    assert gone not in out and marker in out, out
+    assert S.scrub(out) == out, "not idempotent"
+
+
+@pytest.mark.parametrize("text", PERSONAL_KEPT)
+def test_scrub_keeps_ordinary_numbers(text: str):
+    assert S.scrub(text) == text
+
+
+def test_a_card_is_decided_by_luhn_and_its_first_digits():
+    wrong = _VISA[:-1] + str((int(_VISA[-1]) + 1) % 10)
+    assert S.scrub(f"n {wrong}") == f"n {wrong}"                 # fails Luhn
+    not_a_card = _card_number("111111111111111")                 # passes Luhn, starts with 1
+    assert S.scrub(f"n {not_a_card}") == f"n {not_a_card}"
