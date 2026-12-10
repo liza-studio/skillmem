@@ -111,6 +111,9 @@ _REFERENCE = _re.compile(
 _SECRET_FLAG = _re.compile(
     r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
     r"""(?![\-$\[])([^\s"',;]{4,})""")
+# `Authorization: required for every endpoint`, `authorization: Optional[str]`:
+# a word written as a word, and after it nothing a credential is written with
+_PLAIN_WORD = _re.compile(r"([^\W\d_]+)(?:[.:!?…]*\Z|(?=[^A-Za-z0-9._~+/=\-]))")
 # `Authorization: token <key>` (GitHub, DRF): the word, then a run with a digit in it
 _AUTH_HEADER = _re.compile(
     r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:token[ \t]+(?=[^\s"',;]{0,4096}\d))?)"""
@@ -965,10 +968,25 @@ def scrub(text: str) -> str:
         text = _scrub_half_pem(text)
     text = _TOKEN_PREFIX.sub("[api-key redacted]", text)
     text = _URL_PASSWORD.sub(r"\1:[secret redacted]@", text)
-    text = _AUTH_HEADER.sub(r"\1[secret redacted]", text)
+    text = _AUTH_HEADER.sub(_auth_value, text)
     text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
     text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
     return _scrub_assign(text)
+
+
+def _plain_word(value: str) -> bool:
+    """`required`, `Optional[str]`, `обязателен`: a word, not a credential —
+    that has a digit, a sign or a capital inside."""
+    word = _PLAIN_WORD.match(value)
+    return word is not None and (word[1].islower() or word[1].istitle() or word[1].isupper())
+
+
+def _auth_value(m: _re.Match[str]) -> str:
+    """What follows `Authorization:` goes, unless it is a word of a sentence
+    about the header or a reference to where the credential is kept."""
+    if _REFERENCE.match(m[2]) or _plain_word(m[2]):
+        return m[0]
+    return m[1] + "[secret redacted]"
 
 
 def _key_line(run: str) -> bool:
@@ -1028,7 +1046,10 @@ def _scrub_assign(text: str) -> str:
             after = _AFTER_SCHEME.match(text, end)
             if after and after[1].startswith("["):
                 continue            # already cut, by the scheme's own rule
-            if after:
+            if after and _REFERENCE.match(after[1]):
+                continue            # `token: Bearer ${TOKEN}`
+            # `secret: Basic overview of the plan` is left to the rule of prose
+            if after and not (_plain_word(after[1]) and _PROSE_AFTER.match(text, after.end())):
                 start, end = after.span(1)
         if start == m.start(4) and (_REFERENCE.match(m[4]) or _is_prose(m, text)):
             continue

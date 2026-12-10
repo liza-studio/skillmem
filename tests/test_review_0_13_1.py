@@ -394,3 +394,38 @@ def test_half_a_pem_block_takes_only_the_keys_lines(text, kept, gone):
         assert part not in out, out
     assert "[private-key redacted]" in out
     assert S.scrub(out) == out, "not idempotent"
+
+
+
+# --------------------------------------------------------------------------- #
+# round 3. `Authorization:` and a word is a sentence about the header
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("text", [
+    "Authorization: required for every endpoint",
+    "Authorization: optional",
+    "Authorization: REQUIRED.",
+    "authorization: Optional[str] = Header(None)",
+    "Authorization: обязателен для всех запросов",
+    "Authorization: ${AUTH_TOKEN}",
+    'headers["Authorization"] = os.environ["AUTH"]',
+    "token: Bearer ${TOKEN}",
+    "secret: Basic overview of the plan",
+    "Authorization: Bearer ${TOKEN}",
+])
+def test_a_word_after_authorization_is_kept(text: str):
+    assert S.scrub(text) == text
+
+
+@pytest.mark.parametrize("text, gone", [
+    ("Authorization: abcdef123456", "abcdef123456"),
+    ("Authorization: AbCdEfGhIjKl", "AbCdEfGhIjKl"),
+    ("authorization = 9f8e7d6c5b4a3928", "9f8e7d6c5b4a3928"),
+    ("Authorization: required9f8e7d6c", "required9f8e7d6c"),
+    ("Authorization: Bearer abc123DEF456ghi789", "abc123DEF456ghi789"),
+    ("token: Bearer abc123def456", "abc123def456"),
+    ("secret: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+    ("token: Bearer ${TOKEN}abc123def456", "abc123def456"),
+])
+def test_a_credential_after_authorization_is_cut(text: str, gone: str):
+    _cut(text, gone)
