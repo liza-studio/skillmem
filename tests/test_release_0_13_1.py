@@ -575,3 +575,70 @@ def test_the_models_time_is_counted_from_the_hooks_limit_not_35_seconds(recap_en
     recap_env["session_id"] = "eeee5555-ffff-0000-1111-222233334444"
     _hook(recap_env, "session-recap", hook_event_name="Stop")
     assert stop - 2 <= calls[1]["timeout"] <= stop
+
+
+# --------------------------------------------------------------------------- #
+# H7: mem_learn's defaults and what it says about a duplicate
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def mcp(home):
+    from skillmem import mcp_server as m
+    m._CONN = None
+    yield m
+    if m._CONN is not None:
+        m._CONN.close()
+        m._CONN = None
+
+
+def _answer(result) -> dict:
+    return json.loads(result[0].text)
+
+
+def _learn(mcp, slug: str, **more) -> dict:
+    return _answer(mcp._tool_learn({
+        "slug": slug, "title": "Deploy the nginx config with a reload",
+        "trigger": "the nginx config changed and has to go live",
+        "steps": "nginx -t, then systemctl reload nginx, then curl the health page",
+        "outcome": "success", **more}))
+
+
+def test_a_learned_skill_is_private_unless_the_caller_says_otherwise(mcp):
+    assert _learn(mcp, "skill-nginx-reload")["ok"]
+    conn = mcp._shared_conn()
+    assert S.get(conn, "skill-nginx-reload").visibility == "private"
+    assert S.MemoryItem(slug="x", kind="skill", title="t", body="b").visibility == "private"
+    assert _learn(mcp, "skill-nginx-public", visibility="public", check_conflicts=False)["ok"]
+    assert S.get(conn, "skill-nginx-public").visibility == "public"
+    (tool,) = [t for t in mcp.TOOLS if t.name == "mem_learn"]
+    assert tool.inputSchema["properties"]["visibility"]["default"] == "private"
+
+
+def test_a_duplicate_is_answered_with_update_first(mcp):
+    assert _learn(mcp, "skill-nginx-reload")["ok"]
+    refused = _learn(mcp, "skill-nginx-reload-again")
+    assert refused["error"].startswith("duplicate-candidates:")
+    assert "skill-nginx-reload" in refused["error"]
+    hint = refused["hint"]
+    assert "mem_update" in hint and "check_conflicts=false" in hint
+    assert hint.index("mem_update") < hint.index("check_conflicts=false")
+    assert S.get(mcp._shared_conn(), "skill-nginx-reload-again") is None
+
+
+def test_a_skipped_duplicate_check_is_said_in_the_answer(mcp):
+    assert "conflict_check" not in _learn(mcp, "skill-nginx-reload")
+    forced = _learn(mcp, "skill-nginx-reload-again", check_conflicts=False)
+    assert forced["ok"] and "skipped" in forced["conflict_check"]
+
+
+def test_the_pending_file_is_replaced_not_rewritten(home, monkeypatch):
+    """A reader between the truncation and the write saw an empty file."""
+    H._write_pending("sess-1", {"pending": [["a", "h"]], "offered": ["a"]})
+    path = H._pending_file("sess-1")
+    before = path.stat().st_ino
+    monkeypatch.setattr(Path, "write_text", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("written in place")))
+    H._write_pending("sess-1", {"pending": [], "offered": ["a", "b"]})
+    assert H._read_pending("sess-1") == {"pending": [], "offered": ["a", "b"]}
+    assert path.stat().st_ino != before
+    assert [p.name for p in path.parent.iterdir()] == [path.name]

@@ -960,7 +960,11 @@ def _read_pending(session_id: str) -> dict[str, Any]:
 
 def _write_pending(session_id: str, data: dict[str, Any]) -> None:
     try:
-        _pending_file(session_id).write_text(json.dumps(data), encoding="utf-8")
+        # renamed into place: two hooks of one session read and write it, and
+        # one that read it half written took it for empty (nothing offered,
+        # nothing pending, the turn's start forgotten)
+        from .export import _publish
+        _publish(_pending_file(session_id), json.dumps(data).encode("utf-8"))
     except Exception:
         pass
 

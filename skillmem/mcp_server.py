@@ -251,7 +251,7 @@ def _tool_learn(args: dict[str, Any]) -> list[TextContent]:
         agent=_agent(),
         tags=args.get("tags") or [],
         topics=args.get("topics") or [],
-        visibility=args.get("visibility", "public"),
+        visibility=args.get("visibility", "private"),   # as storage and every other surface
         ttl_days=args.get("ttl_days"),
     )
     try:
@@ -261,9 +261,24 @@ def _tool_learn(args: dict[str, Any]) -> list[TextContent]:
             actor=f"mcp:{_agent()}",
             explicit=_named(args, ("visibility", "project", "tags", "topics", "ttl_days")),
         )
-    except (S.MemoryConflict, S.SealedRecord, ValueError) as exc:
+    except S.MemoryConflict as exc:
+        if not str(exc).startswith("duplicate-candidates:"):
+            return _err(str(exc))
+        # what to do about it, the better way first: one skill kept current
+        # is found; two that say nearly the same compete in every recall
+        return _Err([TextContent(type="text", text=json.dumps({
+            "error": str(exc),
+            "hint": ("A similar record exists (the first candidate is the closest). "
+                     "First choice: mem_update that record's slug, adding what is new, "
+                     "with a reason. Only if this is a different procedure: mem_learn "
+                     "again with check_conflicts=false."),
+        }, ensure_ascii=False))])
+    except (S.SealedRecord, ValueError) as exc:
         return _err(str(exc))
-    return _ok({"ok": True, "slug": result.slug, "id": result.id, "kind": result.kind})
+    payload = {"ok": True, "slug": result.slug, "id": result.id, "kind": result.kind}
+    if not bool(args.get("check_conflicts", True)):
+        payload["conflict_check"] = "skipped (check_conflicts=false): duplicates were not looked for"
+    return _ok(payload)
 
 
 def _tool_recall(args: dict[str, Any]) -> list[TextContent]:
@@ -544,7 +559,7 @@ TOOLS: list[Tool] = [
                 "project": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "topics": {"type": "array", "items": {"type": "string"}},
-                "visibility": {"type": "string", "default": "public"},
+                "visibility": {"type": "string", "default": "private"},
                 "ttl_days": {"type": "integer"},
                 "check_conflicts": {"type": "boolean", "default": True},
             },
