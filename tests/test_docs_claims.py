@@ -47,7 +47,8 @@ def _intro() -> str:
 
 
 def _unreleased() -> str:
-    return CHANGELOG.split("\n## Unreleased\n", 1)[1].split("\n## ", 1)[0]
+    """The section these claims went out in: they were unreleased until 0.13.1."""
+    return CHANGELOG.split("\n## 0.13.1\n", 1)[1].split("\n## ", 1)[0]
 
 
 # --------------------------------------------------------------------------- #

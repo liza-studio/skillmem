@@ -1,6 +1,57 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
+
+Hardening: what the secret filter cuts and where it is applied, a recap child
+that cannot outlive its hook, and an import that no longer locks other
+sessions out of the database. Everything below the first nine entries was
+already on this line of code, unreleased, since 0.13.0.
+
+- **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,
+  `CLIENT_SECRET=` and `*_KEY=` passed it: `\b` does not fall between `_` and
+  a letter. Also cut now: `Authorization:` values, `Bearer` / `Basic`
+  credentials, `--password X` / `--token X`, the password in
+  `scheme://user:password@host` (postgres, mysql, mongodb, redis, amqp,
+  https), `github_pat_`, `gho_`, `ghs_`, `xoxb-`, `xoxp-`, `hf_`, `пароль:`,
+  and a private key block cut in half (BEGIN without END, END without BEGIN).
+  `tokens: 12345678`, hashes, session ids, dates and amounts are left alone.
+- **The filter cuts personal data**: e-mail addresses, phone numbers (with a
+  plus and 10 to 15 digits, or eleven digits from an 8) and card numbers (13
+  to 19 digits that pass the Luhn check and start as a card does). Tax and
+  registration numbers, bank accounts, amounts, Telegram ids, IP addresses,
+  timestamps, `user@host` and `git@host:path` are left alone.
+- **Records already stored are not rewritten by the wider filter.** A record
+  given again word for word (its file imported again, its own text sent back)
+  is compared as 0.13.0 stored it: hash and approval stay. Other text is a
+  rewrite and goes through the wider filter whole; an approved record is
+  still the owner's to rewrite, and a rewrite still needs approving again.
+- **The recap's text is filtered three times**: the transcript window before
+  it goes to `claude -p`, the note before it is written, and the notes
+  `session-history` reads back into a new session (notes on disk from before
+  are not rewritten; they are filtered as they are read).
+- **The recap's `claude -p` child runs in its own process group** and is
+  killed with everything it started on its timeout, when the watchdog ends
+  the hook, and when the hook is sent SIGTERM (logged as `terminated
+  (SIGTERM)`). On Windows the child alone is killed, as before.
+- **The final recap keeps to `SKILLMEM_RECAP_MAX_PARALLEL`.** SessionEnd's
+  recap ran when every slot was busy; many sessions closed at once each
+  started a model. It waits for a slot while a call would still fit, and
+  makes none without one (`skip:busy`). `skillmem recap` by hand is not held.
+- **An import no longer holds the write lock for a whole directory.**
+  `skillmem migrate` ran as one transaction: with thousands of files, a recap
+  indexing its note beside it waited out its busy timeout (`index-failed
+  OperationalError`; the note was on disk and not in the database). A file
+  whose record already says what the file says is answered by a read, with no
+  write lock; a new or edited file is its own transaction.
+- **MCP.** `mem_learn` stores `private` by default, as storage and every other
+  surface do (it said `public`). A refused near-duplicate carries a hint:
+  `mem_update` the existing record first, `check_conflicts=false` second; an
+  answer to a call that switched the check off says so. `mem_search` and
+  `mem_recall` answer with `semantic: true|false`, and warn when nothing was
+  found without the semantic layer. A new record's slug over MCP is lowercase
+  latin letters and digits joined by `-`, `_` or single dots; records that
+  exist keep theirs, as do imported files, the owner's own and HTTP's.
+- The pending-rules file is renamed into place instead of rewritten.
 
 - **Four fixes from a review of the whole 0.14 branch.**
   - A recap note whose index write was refused waits in a queue in the state
