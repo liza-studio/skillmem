@@ -304,7 +304,7 @@ def test_the_recap_marks_its_child_and_auto_recall_knows_the_prompt(db, tmp_path
         return SimpleNamespace(stdout=("## DONE\n" + "x" * 150).encode(), returncode=0, stderr=b"")
 
     monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     _hook(db, "session-recap", {"session_id": "abcd1234-ffff-0000-1111-222233334444",
                                 "transcript_path": str(transcript), "hook_event_name": "Stop"})
     (call,) = calls

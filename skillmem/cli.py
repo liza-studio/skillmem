@@ -404,6 +404,10 @@ def inject(
 ) -> None:
     """Session briefing for the SessionStart hook: the pinned rules with their
     text while the budget lasts, and how many more rules there are."""
+    from . import hooks as _hooks
+    if _hooks.resumed(_hooks.read_input_if_any()):
+        _hooks._outcome(_hooks.STATUS_SKIP, "skip:resume")
+        return
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     if fmt == "json":

@@ -257,7 +257,7 @@ rules you wrote yourself.
 | UserPromptSubmit | `auto-recall` | Feedback + skills matched against the prompt: up to 3 rules and 2 skills in about 1,500 characters; an approved rule's line carries the day the record last changed. Of what the search ranks first, a record is shown only when it is close to the prompt: the cosine of the two is at least `SKILLMEM_AUTO_RECALL_MIN_COSINE` (default 0.51), or the record holds at least `SKILLMEM_AUTO_RECALL_MIN_WORDS` of the prompt's distinct words (default 0.20); nothing takes the place of a record left out, so a prompt about nothing in memory gets nothing. Either variable set to 0 shows whatever ranks first, as before 0.14. The defaults were fitted on a synthetic database of short Russian texts and are a first value, not a measured optimum: there they cut the records shown from 278 to 110 over 56 labelled prompts and kept 31 of the 34 relevant ones; on other texts they may cut more of what is relevant (a long prompt lowers the share of words, and the embedding model scores jargon low). Each call's log line has the closest cosine among the records the search picked (`best`) and how many of them were left out (`weak`). Without the embedding model there is no cosine, and the hook shows what ranks first (`relevance: off:no-embedding` in the log). A prompt that is only Claude Code's own task notifications or subagent reports is skipped |
 | PreToolUse | `tool-recall` | Skills/warnings for the Bash command or the edited file (including notebooks). Searched by what the call does and the file names in it, not by its directories and flags; silent unless a record holds one of those file names or at least `SKILLMEM_TOOL_RECALL_MIN_MATCH` of the words of one of its commands (default 0.6, never fewer than two; a preliminary value). One record is offered until it has been shown `SKILLMEM_TOOL_RECALL_SESSION_LIMIT` times in the session (default 2) |
 | PostToolUse | `test-witness` | Records that a test runner, run alone in Bash, succeeded, with the call's id and session; `mem_reinforce` needs this for `test_passed`, and spends each run once |
-| Stop | `session-recap` | Distills the session into a markdown note via `claude -p`. **This sends text off the machine:** the last 50 KB of the text of the session's user and assistant messages goes to the model `SKILLMEM_RECAP_MODEL` (default `claude-haiku-4-5-20251001`) through your `claude` CLI, with whatever account and endpoint it is configured for. Tool calls, tool results and thinking are left out; text that is part of those messages (a paste, output the assistant quoted) is not, and nothing is redacted. Nothing is sent for a transcript under 20 lines or without `claude` on PATH. `SKILLMEM_NO_RECAP=1` in Claude Code's environment turns the hook off (`skillmem recap` by hand still sends). `init --hooks minimal` does not install the hook, and does not remove one already installed. Rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s; the limit is a stamp file in the state directory, and a hook that cannot write it is not limited), one note per session per day, titled with the date and the session. The child runs with no tools and no MCP servers, and with no hooks where the CLI accepts `--settings` and the settings file for it could be written (otherwise skillmem's own hooks still do nothing in the child, and yours run). The model gets `SKILLMEM_RECAP_TIMEOUT` seconds (default 85), in the hook at most 75 from its start: Claude Code ends the hook at 95 |
+| Stop | `session-recap` | Writes a mechanical note from the transcript (the last requests, files changed, tools used): no model, nothing sent. The model's recap is made once, at SessionEnd, and replaces it. With `SKILLMEM_RECAP_STOP_MODEL=1` Stop does what it did through 0.13.0: distills the session into a markdown note via `claude -p`. **This sends text off the machine:** the last 50 KB of the text of the session's user and assistant messages goes to the model `SKILLMEM_RECAP_MODEL` (default `claude-haiku-4-5-20251001`) through your `claude` CLI, with whatever account and endpoint it is configured for. Tool calls, tool results and thinking are left out; text that is part of those messages (a paste, output the assistant quoted) is not; the text passes the secret filter before it is sent, and that filter is a net, not a guarantee (see "What the secret filter does not catch"). Nothing is sent for a transcript under 20 lines or without `claude` on PATH. `SKILLMEM_NO_RECAP=1` in Claude Code's environment turns the hook off (`skillmem recap` by hand still sends). `init --hooks minimal` does not install the hook, and does not remove one already installed. Rate-limited (one call per session per `SKILLMEM_RECAP_MIN_INTERVAL`, default 600s; the limit is a stamp file in the state directory, and a hook that cannot write it is not limited), one note per session per day, titled with the date and the session. The child runs with no tools and no MCP servers, and with no hooks where the CLI accepts `--settings` and the settings file for it could be written (otherwise skillmem's own hooks still do nothing in the child, and yours run). The model gets `SKILLMEM_RECAP_TIMEOUT` seconds (default 85), in the hook at most 75 from its start: Claude Code ends the hook at 95 |
 | SessionEnd | `session-recap` | The session's last word, not rate-limited, so the closing turns can still reach memory. Sends the last 20 KB of the same text to the same model, on the same conditions. Its own budget: `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45, or `SKILLMEM_RECAP_TIMEOUT` if that is lower), in the hook at most 40 from its start: Claude Code ends this hook at 60 |
 
 All hooks are best-effort: a broken database or missing model never blocks Claude Code. Which is
@@ -355,6 +355,60 @@ record changes only by the owner, backups round-trip, every read-then-write deci
 under the write lock, …), the function that enforces each, and their status at the current
 release. `tests/properties/` checks them. What is still open is listed under "Known issues" in
 the [CHANGELOG](CHANGELOG.md).
+
+### What the secret filter does not catch
+
+What is stored, and what a hook passes on, goes through a filter that cuts secrets of a
+recognisable form: API keys and tokens by their prefix, private key blocks, `Authorization`
+values, the password in `scheme://user:password@host`, and the value after a name such as
+`DB_PASSWORD=`, `"token": "…"` or `--password …`. It is a net, not a guarantee. In particular,
+**a password made of plain words after `password:` is not caught**: `password: correct horse
+battery staple` is stored as written (0.13.0 cut its first word), because a sentence after the
+name — `password: always from the vault`, `Пароль: никогда — только файлом` — is the owner's own
+rule and is not cut. For the same reason a reference to where the secret is kept
+(`${TOKEN}`, `os.environ[…]`) and the word `Bearer` in `token: Bearer <key>` are left, where
+0.13.0 cut them. A sentence here is a word written as a word and one more word of letters
+after it: `password: letmein prod` is left, while `password: abcdef **x1**`,
+`password: hunterhunter [prod]` and `password: letmein (x1)` are a value with a note beside
+it and are cut. In `password: token: <key>` the second name is a name: the key after it is
+cut and `token:` stays (0.13.0 cut `token:` and left the key). Everything else that 0.13.0
+cut is cut.
+
+Also not caught:
+
+- a value shorter than six characters (`DB_PASSWORD=p4ss`), after `--password` one shorter
+  than four, and after `Authorization:` one shorter than eight;
+- after `Authorization:`, `Bearer` or `Basic`: a credential that is one plain word (letters
+  only, all lower case, all capitals or with a capital first), with or without `!`, `:` or
+  markup after it; `Basic user:password` and `Basic YWJjZGVm` with no digit, change of case or
+  `=` in them, or shorter than sixteen characters; a value in square brackets; a key in quotes
+  after `Bearer` (`token: Bearer "…"` too); the header's own value in
+  `Authorization: abcd1234efgh5678&token=…`, where only what follows `token=` goes;
+- all but the first word of a quoted value with spaces in it, and a value written as a YAML
+  block;
+- `-----BEGIN PGP PRIVATE KEY BLOCK-----` with no end, and a key whose every line has a
+  prefix (`> `, `# `, a line number).
+
+And the other way, cut though it is not a secret: a phrase about the header written with a
+hyphen, a slash or an underscore (`Authorization: per-request tokens`, `role-based`,
+`required/optional`, `AUTH_TOKEN`, `<api-token>`), anything longer than 256 characters with
+no space in it after `Authorization:`, and code that assigns to such a name
+(`token := os.Getenv("X")`, `token = token.lower()`).
+
+Of a private key block cut in half, only the key's own lines next to the marker go. Left: a
+first line, or more than one last line, that reads as a word or a number, and the marker with
+it; pieces shorter than twelve characters on a line that has other text; a line of short
+pieces of unequal width (`q8Zk1yT2 AQEF hkiG`); a key in JSON escaped twice (`\\n`). And the
+other way: a word in capitals, a hash or a path alone on the line next to the marker
+(`TODO`, `/etc/ssl/private/key`) is taken for the key's line and cut, and so are words
+between two lines of a key. A sentence with both markers and no key between them
+(`-----BEGIN … -----END …`) is cut, as in 0.13.0. Filtering a text twice gives the same text
+except beside such a half block with a cut already made on its header line, and in rare
+lines where a kept reference after `Authorization:` runs into a cut made later (the second
+pass then cuts more, never less).
+
+Personal data (e-mail addresses, phone numbers, card numbers, amounts) is not cut either.
+Do not paste a secret into a record; wrap what must not be stored in `<private>…</private>`.
 
 ### What `verify` checks
 

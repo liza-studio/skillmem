@@ -155,7 +155,8 @@ class HookCommand(click.Command):
             return result
         except (Exception, SystemExit) as exc:
             # the type only: a message can quote the input (INV-10)
-            _event_end(event, STATUS_FAILED, f"error {type(exc).__name__}")
+            _event_end(event, STATUS_FAILED, "terminated (SIGTERM)"
+                       if isinstance(exc, _Terminated) else f"error {type(exc).__name__}")
             return None
         finally:
             _event_forget(event)
@@ -169,6 +170,7 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
                    from_signal: bool) -> None:
     """Report the kill, then exit. The timer and the alarm fire together: the
     first one reports, and the other must not cut its line short."""
+    _kill_children()    # the recap's `claude -p` does not outlive the hook
     if not dying.acquire(blocking=False):
         if from_signal:
             # The alarm must exit whatever the timer thread is doing: this is
@@ -188,6 +190,75 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
         writer.join(0.5)
     finally:
         os._exit(0)     # whatever became of the line
+
+
+# The recap's `claude -p`, while it runs. It leads its own process group, so
+# it and whatever it started can be killed together: on its timeout, by the
+# watchdog, and when the hook itself is told to stop (SIGTERM).
+_children: set[Any] = set()
+
+
+def _kill_group(proc: Any) -> None:
+    try:
+        if os.name == "nt":
+            proc.kill()         # no process groups there: the child alone
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)   # not yet reaped: the id is still its own
+    except OSError:
+        pass
+
+
+def _kill_children() -> None:
+    for proc in list(_children):
+        _kill_group(proc)
+
+
+class _Terminated(SystemExit):
+    """SIGTERM while the recap's child ran."""
+
+
+def _run_child(argv: list[str], *, input: bytes, timeout: float,
+               env: dict[str, str]) -> Any:
+    """``subprocess.run`` for the recap's child, in a process group of its
+    own. On the timeout, on SIGTERM and on anything else that ends the wait
+    the whole group is killed before the error goes on."""
+    # The handler is in place before the child exists. A signal that comes
+    # while the child is being started only leaves a mark: raising there
+    # would lose the one reference the group can be killed by.
+    proc: Any = None
+    stopped = False
+
+    def stop(*_: Any) -> None:
+        nonlocal stopped
+        stopped = True
+        if proc is not None:
+            raise _Terminated(143)
+
+    handled = (hasattr(signal, "SIGTERM")
+               and threading.current_thread() is threading.main_thread())
+    if handled:
+        previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                start_new_session=os.name != "nt")
+        _children.add(proc)
+        if stopped:
+            raise _Terminated(143)
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        if proc is not None:
+            _kill_group(proc)
+            try:
+                proc.communicate(timeout=5)     # reaped, its pipes closed
+            except Exception:
+                pass
+        raise
+    finally:
+        _children.discard(proc)
+        if handled:
+            signal.signal(signal.SIGTERM, previous)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 class HookGroup(click.Group):
@@ -214,6 +285,59 @@ def _read_input() -> dict[str, Any]:
         data = data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    _event_input(data)
+    return data
+
+
+def resumed(data: dict[str, Any]) -> bool:
+    """SessionStart's `source` is "resume": the session's transcript already
+    holds what its first start was given, and saying it again only spends
+    context. Every other value (startup, clear, compact, fork, one this
+    version does not know) and no value at all are a start."""
+    return data.get("source") == "resume"
+
+
+def read_input_if_any(wait: float = 0.5) -> dict[str, Any]:
+    """The hook input for a command that is also run by hand (`inject`):
+    nothing at a terminal, and nothing when no input arrives in ``wait``
+    seconds (a caller that left stdin open and silent must not hang it)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        try:
+            fd = sys.stdin.fileno()
+        except (OSError, ValueError):       # not a real file: all of it is there
+            return _read_input()
+    except Exception:
+        return {}
+    chunks: list[bytes] = []
+    done = threading.Event()
+
+    def read() -> None:
+        # os.read, not the buffered reader: a thread left inside that one
+        # holds its lock at interpreter exit
+        try:
+            while sum(map(len, chunks)) <= HOOK_INPUT_MAX_BYTES:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    done.set()
+                    return
+                chunks.append(chunk)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+    except RuntimeError:
+        return {}
+    if not done.wait(wait):
+        return {}
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception:
+        return {}
+    data = data if isinstance(data, dict) else {}
     _event_input(data)
     return data
 
@@ -949,7 +1073,11 @@ def _read_pending(session_id: str) -> dict[str, Any]:
 
 def _write_pending(session_id: str, data: dict[str, Any]) -> None:
     try:
-        _pending_file(session_id).write_text(json.dumps(data), encoding="utf-8")
+        # renamed into place: two hooks of one session read and write it, and
+        # one that read it half written took it for empty (nothing offered,
+        # nothing pending, the turn's start forgotten)
+        from .export import _publish
+        _publish(_pending_file(session_id), json.dumps(data).encode("utf-8"))
     except Exception:
         pass
 
@@ -2006,11 +2134,31 @@ def _matching_files(directory: Path, pattern: str) -> list[Path]:
             if fnmatchcase(_filename_key(p.name), _filename_key(pattern)) and p.is_file()]
 
 
+def _history_excerpt(body: str, limit: int = 600) -> str:
+    """What the next session is shown of a note: its beginning. Of a note
+    with a part added below the model's recap, the beginning of both: what
+    the session did last is under the recap, however long the recap is."""
+    head, mark, later = ("\n" + body).partition("\n" + _AFTER_RECAP)
+    if not mark or len(body) <= limit:
+        return body[:limit]
+    # the heading has said that no model read this part
+    later = "\n".join(l for l in later.splitlines()
+                      if l.strip() and not l.startswith("_Mechanical recap"))
+    tail = f"{_AFTER_RECAP}\n{later}"[:limit * 2 // 5].rstrip()
+    head = head.strip()
+    if len(head) + 1 + len(tail) <= limit:
+        return f"{head}\n{tail}".strip()
+    return head[:limit - len(tail) - 2].rstrip() + "…\n" + tail
+
+
 @hook_group.command("session-history")
 def session_history() -> None:
     """Top-3 freshest session-*.md from project memory → "where we left off" context."""
     data = _read_input()
     _prune_dedup_files()
+    if resumed(data):
+        _outcome(STATUS_SKIP, "skip:resume")
+        return
     memory_dir = _memory_dir_for(data)
     if memory_dir is None:
         _outcome(STATUS_SKIP, "skip:no-memory-dir")
@@ -2029,7 +2177,9 @@ def session_history() -> None:
             continue
         # Strip yaml frontmatter (---...---) and blank lines.
         body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)
-        body = "\n".join(l for l in body.splitlines() if l.strip())[:600]
+        # a note written before 0.13.1 is on disk as the model wrote it
+        body = S.scrub(body)
+        body = _history_excerpt("\n".join(l for l in body.splitlines() if l.strip()))
         if body:
             sections += f"\n\n### [{f.stem}] origin=derived\n{body}…"
     if not sections:
@@ -2110,6 +2260,16 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 RECAP_MODEL = os.environ.get("SKILLMEM_RECAP_MODEL", "claude-haiku-4-5-20251001")
 RECAP_TIMEOUT = _env_int("SKILLMEM_RECAP_TIMEOUT", 85, 5, 600)
 RECAP_MAX_TRANSCRIPT = 51_200  # last 50KB of filtered text
+
+
+def recap_stop_calls_model() -> bool:
+    """SKILLMEM_RECAP_STOP_MODEL=1: Stop's recap is the model's, as it was
+    through 0.13.0. Without it Stop writes the mechanical note and the model
+    is called once, when the session ends."""
+    return os.environ.get("SKILLMEM_RECAP_STOP_MODEL") == "1"
+
+
+RECAP_SCRUB_MARGIN = 4_096     # see _recap: longer than a secret, a private key included
 # Stop fires after every assistant turn: at most one model call per session
 # per interval, and one note per session per day.
 RECAP_MIN_INTERVAL = _env_int("SKILLMEM_RECAP_MIN_INTERVAL", 600, 0, 86_400)
@@ -2133,6 +2293,9 @@ RECAP_NO_HOOKS_SETTINGS = '{"disableAllHooks": true}\n'
 # and gives less input than Stop's.
 RECAP_TIMEOUT_FINAL = _env_int("SKILLMEM_RECAP_TIMEOUT_FINAL", min(RECAP_TIMEOUT, 45), 5, 600)
 RECAP_MAX_TRANSCRIPT_FINAL = 20_480
+# a final recap that found every slot busy waits for one while at least this
+# many seconds would be left for the model's answer
+RECAP_FINAL_MIN_CALL = 20
 # Inside a hook the model's answer has to leave time for what follows it, or
 # the watchdog ends a recap whose answer had arrived: the wait for the note's
 # lock (up to 5s), the write, and the index, which waits for a busy database
@@ -2239,11 +2402,33 @@ def _note_basis(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _publish_note(outfile: Path, basis: int, text: str,
+# what a session did after the model's recap of it, added below that recap
+_AFTER_RECAP = "## AFTER THIS RECAP (mechanical)"
+
+
+def _model_note(path: Path) -> tuple[str, int] | None:
+    """What a model wrote in the note on disk, and how much of the transcript
+    it had read. None: there is no note, or it is the mechanical one."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.strip() or "\n  recap: mechanical\n" in text[:2000]:
+        return None
+    head, rule, body = text[4:].partition("\n---\n") if text.startswith("---\n") else ("", "", "")
+    if not rule:            # no front matter: all of it is someone's text
+        head, body = "", text
+    read = (re.search(r"^\s*model_transcript_bytes:\s*(\d+)\s*$", head, re.M)
+            or re.search(r"^\s*transcript_bytes:\s*(\d+)\s*$", head, re.M))
+    return body.split("\n" + _AFTER_RECAP, 1)[0].strip(), int(read.group(1)) if read else 0
+
+
+def _publish_note(outfile: Path, basis: int, text: str | Callable[[], str],
                   index: Callable[[Path], None] | None = None) -> str:
     """Compare-and-swap the note: re-read the basis INSIDE a short lock, which
     covers the write and ``index`` (the database copy), not the model call, so
-    whoever read less of the transcript never lands last in either."""
+    whoever read less of the transcript never lands last in either. A callable
+    ``text`` is asked under the lock and may decline with ""."""
     path = outfile.with_name(outfile.name + ".publock")
     lock = None
     for _ in range(250):  # ~5s worth of tries; the holder may be indexing
@@ -2257,9 +2442,15 @@ def _publish_note(outfile: Path, basis: int, text: str,
         written = _note_basis(outfile)
         if written > basis:
             return f"skip:stale basis={basis} < written={written}"
+        if callable(text):      # from the note as it is now, not as it was read
+            text = text()
+            if not text:
+                return "skip:model-note-stands"
         tmp = outfile.with_name(outfile.name + f".tmp-{os.getpid()}")
         try:
-            tmp.write_text(text, encoding="utf-8")
+            # a model's summary of a transcript: what the transcript quoted
+            # (a key, a password, an address) is not written down
+            tmp.write_text(S.scrub(text), encoding="utf-8")
             os.replace(tmp, outfile)
         except OSError as exc:
             try:
@@ -2451,6 +2642,81 @@ def _filter_transcript(path: Path) -> str:
     return "\n".join(out)
 
 
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _note_line(text: str, limit: int) -> str:
+    """One line of the mechanical note; a cut is marked. Not `_one_line`:
+    that is recall's, and a second function of the name replaced it."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _mechanical_note(path: Path, start: int = 0) -> str:
+    """A recap put together from the transcript with no model: what was
+    asked, what was run and changed, how it ended. Only what the transcript
+    states; what takes judgement (decisions, new rules) is not written. Each
+    quoted text is filtered before it is cut short: half a secret is not one
+    the filter knows. ``start``: the byte of the transcript to read from."""
+    asked: list[str] = []
+    files: dict[str, None] = {}
+    tools: dict[str, int] = {}
+    answer, answered = "", True
+    with path.open("rb") as fh:
+        fh.seek(start)
+        for raw in fh:
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
+                continue
+            message = rec.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            blocks = ([{"type": "text", "text": content}] if isinstance(content, str)
+                      else [b for b in content if isinstance(b, dict)]
+                      if isinstance(content, list) else [])
+            text = " ".join(b["text"] for b in blocks
+                            if b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
+            if rec["type"] == "user":
+                # a tool's result and Claude Code's own plumbing are not requests
+                if text and not text.startswith(_SYNTHETIC_TURN_PREFIXES):
+                    asked.append(text)
+                    answered = False
+                continue
+            for b in blocks:
+                if b.get("type") != "tool_use" or not isinstance(b.get("name"), str):
+                    continue
+                tools[b["name"]] = tools.get(b["name"], 0) + 1
+                given = b.get("input") if isinstance(b.get("input"), dict) else {}
+                target = given.get("file_path") or given.get("notebook_path")
+                if b["name"] in _EDIT_TOOLS and isinstance(target, str):
+                    files.pop(target, None)
+                    files[target] = None        # the latest edit last
+            if text:
+                answer, answered = text, True
+    if not asked:
+        return ""
+    out = ["_Mechanical recap: put together from the transcript, no model read it._", ""]
+    if not answered:
+        out += ["## UNFINISHED",
+                f"- The last request got no answer: {_note_line(S.scrub(asked[-1]), 300)}", ""]
+    done = []
+    if files:
+        names = list(files)[-20:]
+        done.append(f"- Files changed ({len(files)}): " + ", ".join(names))
+    if tools:
+        ranked = sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        done.append("- Tools used: " + ", ".join(f"{name} ×{n}" for name, n in ranked))
+    if answer:
+        done.append(f"- The last answer began: {_note_line(S.scrub(answer), 300)}")
+    if done:
+        out += ["## DONE", *done, ""]
+    out += [f"## REQUESTS (the last {min(len(asked), 5)} of {len(asked)})",
+            *(f"- {_note_line(S.scrub(t), 200)}" for t in asked[-5:])]
+    return "\n".join(out)
+
+
 @hook_group.command("session-recap")
 def session_recap() -> None:
     """Session recap via `claude -p` → session note in the project's memory/."""
@@ -2562,7 +2828,95 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     if not filtered.strip():
         return "skip:no-text"
     cap = RECAP_MAX_TRANSCRIPT_FINAL if is_session_end else RECAP_MAX_TRANSCRIPT
-    payload = filtered.encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+    # Filtered before it leaves the machine. A little more than the window is
+    # filtered and then cut, so a secret lying across the window's edge is
+    # seen whole and does not leave its tail.
+    payload = S.scrub(filtered.encode("utf-8")[-(cap + RECAP_SCRUB_MARGIN):].decode(
+        "utf-8", errors="replace")).encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+
+    # The date and the session, the same for every rewrite of the note. Not a
+    # line of the answer: the first one is whatever the model opened with.
+    desc = f"Session recap {day} ({sid})"
+
+    def index(path: Path) -> None:
+        _index_tracked(session_id, path)
+
+    def publish(summary: str, *, mechanical: bool = False) -> str:
+        ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def note(body: str, *extra: str) -> str:
+            # before the note is written: a kill between the write and the
+            # index must not leave a note nothing will index
+            if not _mark_unindexed(session_id, outfile):
+                _note("no-unindexed-marker")
+            return ("---\n"
+                    f"name: {slug}\n"
+                    f"description: {json.dumps(desc, ensure_ascii=False)}\n"
+                    "metadata:\n"
+                    "  type: note\n"
+                    "  origin: derived\n"
+                    f"  source_session: {session_id}\n"
+                    f"  ended_at: {ended}\n"
+                    f"  transcript_bytes: {basis}\n"
+                    + "".join(f"  {line}\n" for line in extra) +
+                    "---\n\n"
+                    f"{body}\n")
+
+        def without_a_model() -> str:
+            # Under the publish lock: the note is read as it is now. What a
+            # model wrote is never replaced by a list of requests, also when
+            # its recap landed while this one was being put together: it
+            # stays whole, and what the session did after it goes below it.
+            models = _model_note(outfile)
+            if models is None:
+                return note(summary, "recap: mechanical") if summary else ""
+            body, read = models
+            later = _mechanical_note(transcript, read)
+            if not later:
+                return ""
+            return note(f"{body}\n\n{_AFTER_RECAP}\n" + later.replace("\n## ", "\n### "),
+                        f"model_transcript_bytes: {read}")
+
+        return _publish_note(outfile, basis, without_a_model if mechanical else note(summary),
+                             index)
+
+    def mechanical_note() -> str:
+        """The note that needs no model, no `claude` and no slot, written
+        whenever the transcript has grown past the note on disk: the
+        mechanical recap, or under a model's recap what was done after it."""
+        models = _model_note(outfile) is not None
+        grown = _note_basis(outfile) < basis
+        if models and not grown:
+            return "skip:model-note-stands"
+        summary = "" if models else _mechanical_note(transcript)
+        if not models and not summary:
+            return "skip:no-text"
+        if not grown:
+            return "skip:unchanged"
+        problem = publish(summary, mechanical=True)
+        if not problem:
+            _note(f"wrote {outfile.name} (mechanical)")
+        return problem
+
+    # The mechanical note first. The model's recap, when one is made below,
+    # replaces it; when none is (Stop, every slot busy, no answer in time),
+    # this is the note that stays.
+    as_before = recap_stop_calls_model()     # the model on Stop, and no mechanical note
+    by_model = force or as_before
+    if not as_before:
+        problem = mechanical_note()
+        if not by_model:
+            if problem and problem != "skip:model-note-stands":
+                return problem
+            try:        # the attempt, for the rate limit above
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(str(os.getpid()), encoding="utf-8")
+            except OSError:
+                pass
+            if problem:
+                return problem
+            _index_left_behind(None, limit=5)
+            return ""
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
@@ -2594,10 +2948,26 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
         return "skip:debounce"
 
     slot = _acquire_recap_slot()
-    if slot is None and not force:
+    if slot is None and is_session_end:
+        # The final recap keeps to the limit too: many sessions closed at once
+        # each started a `claude -p`. It waits for a slot while a model call
+        # would still fit in what is left of the hook's time.
+        patience = 10.0
+        if answer_by is not None and _event is not None:
+            patience = (answer_by - (time.monotonic() - _event["started"])
+                        - RECAP_FINAL_MIN_CALL)
+        until = time.monotonic() + patience
+        while slot is None and time.monotonic() < until:
+            time.sleep(0.25)
+            slot = _acquire_recap_slot()
+    if slot is None and (is_session_end or not force):
         _release(session_lock)
+        if as_before and is_session_end:
+            # through 0.13.0 the final recap ran without a slot: the
+            # session's last work is not left with no note at all
+            mechanical_note()
         return "skip:busy"
-    if slot is None:     # the final recap is not dropped for a busy slot
+    if slot is None:     # asked for by hand: the owner's call is not dropped
         _note("final-runs-without-slot")
     # the attempt, not the success: a failing model gets no call per turn
     try:
@@ -2623,10 +2993,10 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
         left = deadline - time.monotonic()
         if left < 3:        # a retry with no time to answer in is not started
             raise subprocess.TimeoutExpired(claude_bin, budget)
-        proc = subprocess.run(
+        proc = _run_child(
             [claude_bin, "-p", "--model", RECAP_MODEL, *flags],
             input=(RECAP_PROMPT + payload + "\n---\n").encode("utf-8"),
-            capture_output=True, timeout=left,
+            timeout=left,
             # the child's own Stop hook must not recap the recap
             env={**os.environ, "SKILLMEM_NO_RECAP": "1", RECAP_CHILD_ENV: "1"},
         )
@@ -2678,30 +3048,7 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     if code != 0 or len(summary) < 100:
         return f"model-failed rc={code} len={len(summary)} transcript={len(payload)}b"
 
-    # The date and the session, the same for every rewrite of the note. Not a
-    # line of the answer: the first one is whatever the model opened with.
-    desc = f"Session recap {day} ({sid})"
-    ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def index(path: Path) -> None:
-        _index_tracked(session_id, path)
-
-    # before the note is written: a kill between the write and the index must
-    # not leave a note nothing will index
-    if not _mark_unindexed(session_id, outfile):
-        _note("no-unindexed-marker")
-    problem = _publish_note(outfile, basis,
-        "---\n"
-        f"name: {slug}\n"
-        f"description: {json.dumps(desc, ensure_ascii=False)}\n"
-        "metadata:\n"
-        "  type: note\n"
-        "  origin: derived\n"
-        f"  source_session: {session_id}\n"
-        f"  ended_at: {ended}\n"
-        f"  transcript_bytes: {basis}\n"
-        "---\n\n"
-        f"{summary}\n", index)
+    problem = publish(summary)
     if problem:
         return problem
     _note(f"wrote {outfile.name} ({len(summary)}b)")

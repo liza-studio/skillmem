@@ -339,7 +339,7 @@ def test_summariser_always_gets_the_safety_flags(
         return SimpleNamespace(stdout=b"## DONE\n" + b"x" * 120, returncode=0,
                                stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     H.run_recap({"session_id": "cage-1234-5678", "transcript_path": str(transcript)})
     assert argv, "the model was never called"
     cmd = argv[0]

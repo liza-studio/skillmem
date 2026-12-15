@@ -74,6 +74,21 @@ def _limit(args: dict[str, Any], default: int, cap: int = 100) -> int:
     return max(1, min(n, cap))
 
 
+def _semantic(payload: dict[str, Any], found: int) -> dict[str, Any]:
+    """Say whether the semantic layer took part in this answer. Without it a
+    query matches only words that occur in a record, in the query's language:
+    nothing found then is not "nothing is there"."""
+    from . import embed
+    payload["semantic"] = embed.available()
+    if not found and not payload["semantic"]:
+        payload["warning"] = (
+            "Nothing found, and the semantic layer is off (not installed, or "
+            "MEM_SEMANTIC=0): only records containing the query's own words could "
+            "match. Try other wording, or the record's other language, before "
+            "concluding there is nothing. `skillmem doctor` says why it is off.")
+    return payload
+
+
 def _tool_search(args: dict[str, Any]) -> list[TextContent]:
     query = (args.get("query") or "").strip()
     if not query:
@@ -102,7 +117,7 @@ def _tool_search(args: dict[str, Any]) -> list[TextContent]:
         })
         for h in hits
     ]
-    return _ok({"count": len(summary), "results": summary})
+    return _ok(_semantic({"count": len(summary), "results": summary}, len(summary)))
 
 
 def _record_id(number: Any) -> int | None:
@@ -314,7 +329,7 @@ def _tool_learn(args: dict[str, Any]) -> list[TextContent]:
         agent=_agent(),
         tags=args.get("tags") or [],
         topics=args.get("topics") or [],
-        visibility=args.get("visibility", "public"),
+        visibility=args.get("visibility", "private"),   # as storage and every other surface
         ttl_days=args.get("ttl_days"),
     )
     try:
@@ -324,9 +339,24 @@ def _tool_learn(args: dict[str, Any]) -> list[TextContent]:
             actor=f"mcp:{_agent()}",
             explicit=_named(args, ("visibility", "project", "tags", "topics", "ttl_days")),
         )
-    except (S.MemoryConflict, S.SealedRecord, ValueError) as exc:
+    except S.MemoryConflict as exc:
+        if not str(exc).startswith("duplicate-candidates:"):
+            return _err(str(exc))
+        # what to do about it, the better way first: one skill kept current
+        # is found; two that say nearly the same compete in every recall
+        return _Err([TextContent(type="text", text=json.dumps({
+            "error": str(exc),
+            "hint": ("A similar record exists (the first candidate is the closest). "
+                     "First choice: mem_update that record's slug, adding what is new, "
+                     "with a reason. Only if this is a different procedure: mem_learn "
+                     "again with check_conflicts=false."),
+        }, ensure_ascii=False))])
+    except (S.SealedRecord, ValueError) as exc:
         return _err(str(exc))
-    return _ok({"ok": True, "slug": result.slug, "id": result.id, "kind": result.kind})
+    payload = {"ok": True, "slug": result.slug, "id": result.id, "kind": result.kind}
+    if not bool(args.get("check_conflicts", True)):
+        payload["conflict_check"] = "skipped (check_conflicts=false): duplicates were not looked for"
+    return _ok(payload)
 
 
 def _tool_recall(args: dict[str, Any]) -> list[TextContent]:
@@ -352,7 +382,7 @@ def _tool_recall(args: dict[str, Any]) -> list[TextContent]:
             "Their bodies are wrapped in a frame; the owner approves one with "
             "`skillmem trust <slug>`."
         )
-    return _ok(payload)
+    return _ok(_semantic(payload, len(results)))
 
 
 #: Evidence nothing outside the agent can back over MCP: there is no signal
@@ -639,7 +669,7 @@ TOOLS: list[Tool] = [
                 "project": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "topics": {"type": "array", "items": {"type": "string"}},
-                "visibility": {"type": "string", "default": "public"},
+                "visibility": {"type": "string", "default": "private"},
                 "ttl_days": {"type": "integer"},
                 "check_conflicts": {"type": "boolean", "default": True},
             },

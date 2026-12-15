@@ -93,7 +93,7 @@ def _model(monkeypatch, *, raises=None, rc=0, stdout=None):
         return SimpleNamespace(stdout=text.encode(), returncode=rc, stderr=b"")
 
     monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     return calls
 
 

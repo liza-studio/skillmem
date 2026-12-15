@@ -18,6 +18,7 @@ Some files have looser frontmatter; we fall back gracefully.
 from __future__ import annotations
 
 import os
+import time
 import re
 import stat
 from dataclasses import dataclass, field
@@ -323,33 +324,41 @@ def import_file(conn, path: Path, *, force: bool = True,
     kind = "note" if named_kind is None else named_kind
     title = _title_from(meta, body, slug)
     session = _source_session(meta)
+    md = meta.get("metadata") or {}
+    explicit = {k for k, v in (("kind", named_kind is not None),
+                              ("source_session", _SESSION_KEYS & md.keys()))
+                if v}
+    item = MemoryItem(slug=slug, kind=kind, title=title, body=body,
+                      source_session=session, visibility="private")
+
+    def copy_of_another(origin: str) -> bool:
+        """This file's slug was taken by a file imported earlier in the run."""
+        if claimed is None:
+            return False
+        # A copy must carry the same text, metadata and named fields:
+        # omitted metadata preserves a value that an explicit null clears.
+        file_key = (title, body, kind, session, origin, frozenset(explicit))
+        first, first_key = claimed.setdefault(slug, (path, file_key))
+        if first == path:
+            return False
+        if first_key == file_key:      # slugs are not per project or per file
+            return True
+        raise ValueError(f"slug '{slug}' was already imported from {first}; "
+                         f"rename one, or import it alone with --source")
+
+    # A file imported before and not edited since is the usual case (a memory
+    # directory is imported again at every SessionEnd): nothing is written, so
+    # the write lock is neither taken nor waited for.
+    if not conn.in_transaction and _storage.unchanged(conn, item, explicit):
+        if copy_of_another(_origin_from(conn, slug, meta, named_kind, kind, default_origin)):
+            return "skipped"
+        return "updated"
     # the row's kind decides the origin, and the existence read the reason and
     # the status: under the write's lock (INV-05)
     with _storage.tx(conn):
-        origin = _origin_from(conn, slug, meta, named_kind, kind, default_origin)
-        md = meta.get("metadata") or {}
-        explicit = {k for k, v in (("kind", named_kind is not None),
-                                  ("source_session", _SESSION_KEYS & md.keys()))
-                    if v}
-        if claimed is not None:
-            # A copy must carry the same text, metadata and named fields:
-            # omitted metadata preserves a value that an explicit null clears.
-            file_key = (title, body, kind, session, origin, frozenset(explicit))
-            first, first_key = claimed.setdefault(slug, (path, file_key))
-            if first != path:      # slugs are not per project or per file
-                if first_key == file_key:
-                    return "skipped"
-                raise ValueError(f"slug '{slug}' was already imported from {first}; "
-                                 f"rename one, or import it alone with --source")
-        item = MemoryItem(
-            slug=slug,
-            kind=kind,
-            title=title,
-            body=body,
-            source_session=session,
-            visibility="private",
-            origin=origin,
-        )
+        item.origin = _origin_from(conn, slug, meta, named_kind, kind, default_origin)
+        if copy_of_another(item.origin):
+            return "skipped"
         existed = conn.execute(
             "SELECT id FROM memory_items WHERE slug = ?", (slug,)
         ).fetchone()
@@ -384,24 +393,32 @@ def import_dir(
         return report
     claimed = {} if claimed is None else claimed   # one directory is a run too
 
-    with _storage.tx(conn):
-        # by name, not glob: glob matched `Rule.MD` on Windows only (INV-11)
-        for path, refused in iter_notes(source, {".md"}, recursive=False):
-            if refused:
-                report.failed.append((path.name, refused))
-                continue
-            if skip_index and path.name.upper() == "MEMORY.MD":
+    # A transaction per file, not one for the directory: that one held the
+    # write lock for as long as thousands of files took, and a recap indexing
+    # its note beside it waited out its busy timeout (`index-failed
+    # OperationalError`). by name, not glob: glob matched `Rule.MD` on Windows only (INV-11)
+    for path, refused in iter_notes(source, {".md"}, recursive=False):
+        if refused:
+            report.failed.append((path.name, refused))
+            continue
+        if skip_index and path.name.upper() == "MEMORY.MD":
+            report.skipped += 1
+            continue
+        try:
+            began, written = time.monotonic(), conn.total_changes
+            action = import_file(conn, path, default_origin=default_origin,
+                                 claimed=claimed)
+            if conn.total_changes != written:
+                # As long off the write lock as on it. Taken again at once, it
+                # starved a writer that polls for it (SQLite's busy handler
+                # sleeps up to 100 ms between tries) through a long import.
+                time.sleep(min(0.05, time.monotonic() - began))
+            if action == "inserted":
+                report.inserted += 1
+            elif action == "skipped":
                 report.skipped += 1
-                continue
-            try:
-                action = import_file(conn, path, default_origin=default_origin,
-                                     claimed=claimed)
-                if action == "inserted":
-                    report.inserted += 1
-                elif action == "skipped":
-                    report.skipped += 1
-                else:
-                    report.updated += 1
-            except Exception as exc:  # noqa: BLE001 - report and continue
-                report.failed.append((path.name, repr(exc)))
+            else:
+                report.updated += 1
+        except Exception as exc:  # noqa: BLE001 - report and continue
+            report.failed.append((path.name, repr(exc)))
     return report

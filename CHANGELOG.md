@@ -1,6 +1,167 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
+
+Hardening: what the secret filter cuts and where it is applied, a recap child
+that cannot outlive its hook, and an import that no longer locks other
+sessions out of the database. Everything from "Four fixes from a review of
+the whole 0.14 branch" down was already on this line of code, unreleased,
+since 0.13.0.
+
+- **A resumed session is not briefed twice.** SessionStart's `inject` and
+  `session-history` read `source` from the hook's input and print nothing on
+  `resume` (logged as `skip:resume`): the conversation being resumed already
+  holds what the first start put in. `startup`, `clear`, `compact`, `fork`,
+  an unknown value, no field and no input at all are briefed as before;
+  `mcp-guard` runs on every start.
+- **Stop's recap no longer calls a model.** After a turn the hook writes a
+  mechanical note from the transcript: the last requests, the files changed,
+  the tools used, how the last answer began, and the request that got no
+  answer, if one did. No `claude`, no slot, nothing leaves the machine, and
+  the note passes the secret filter. The model is called once, at SessionEnd,
+  and its recap replaces the mechanical note; with no free slot or no answer
+  the mechanical note stays. A note a model wrote is never replaced by a
+  mechanical one: when the session goes on after it, what was done since is
+  added below the model's text, under `## AFTER THIS RECAP (mechanical)`,
+  rewritten as the session goes on, and the model's next recap replaces
+  both. The next session is shown the beginning of both parts, within the
+  same 600 characters a note had before: below a long recap the added part
+  is no longer cut off. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on Stop, as
+  through 0.13.0; a final recap that finds every slot busy then leaves the
+  mechanical note, where 0.13.0 ran without a slot.
+- **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,
+  `CLIENT_SECRET=` and `*_KEY=` passed it: `\b` does not fall between `_` and
+  a letter. Also cut now: `Authorization:` values, `Bearer` / `Basic`
+  credentials, `--password X` / `--token X`, the password in
+  `scheme://user:password@host` (postgres, mysql, mongodb, redis, amqp,
+  https), `github_pat_`, `gho_`, `ghs_`, `xoxb-`, `xoxp-`, `hf_`, `пароль:`,
+  and a private key block cut in half (BEGIN without END, END without BEGIN).
+  `tokens: 12345678`, hashes, session ids, dates and amounts are left alone.
+- **The filter does not cut personal data.** E-mail addresses, phone numbers,
+  card numbers, tax and registration numbers, bank accounts, amounts,
+  Telegram ids and IP addresses are stored as written: a rule such as "send
+  mail from info@…" is the owner's own text.
+- **The filter after a review of the whole release.** A name in quotes is a
+  name: `{"password": "…"}`, `'DB_PASSWORD': '…'`, `'api_key' => '…'` and
+  `password := …` are cut. A name may begin with anything and is read in
+  either case: `PGPASSWORD=`, `MYSQL_PWD=`, `clientSecret=`, `accessToken`,
+  `SMTP_PASS=`, `aws_secret_access_key =`, `secret_key=`, `private_key:` are
+  cut; `sort_key=`, `bypass=`, `tokens:`, `password_policy=` are not.
+  In `token: Bearer <key>` the key is cut and the word `Bearer` stays; it
+  was the other way round.
+  A sentence after `password:` is not cut, in Russian or in English: after
+  a bare colon, a word written as a word with the sentence going on after it
+  is prose, and `Пароль: никогда — только файлом` or `password: always from
+  the vault` is stored as written. **This differs from 0.13.0: a password
+  made of plain words after `password:` is not caught** —
+  `password: correct horse battery staple` passes, where 0.13.0 cut its first
+  word. `password: hunter` with nothing after it, `password=hunter and more`,
+  a quoted value and a word with a digit, a sign or mixed case in it are cut
+  as before.
+  A reference to where the secret is kept is not the secret:
+  `client_secret: ${CLIENT_SECRET}`, `TOKEN=$GITHUB_TOKEN`,
+  `os.environ["API_TOKEN"]`, `process.env.API_KEY`, `{{vault_token}}` and
+  `!secret name` are left alone.
+  `Authorization: token <key>` is cut when the key has a digit in it.
+  A word after `Authorization:` is a sentence about the header:
+  `Authorization: required for every endpoint` and
+  `authorization: Optional[str]` are stored as written, and so are
+  `Authorization: ${AUTH_TOKEN}`, `token: Bearer ${TOKEN}` and
+  `secret: Basic overview of the plan`; a value with a digit, a sign or a
+  capital inside it is cut. The word has to be the whole value:
+  `Authorization: admin:Pa55w0rd` and `Authorization: abcdefgh!9` begin
+  with a word and are cut, and so is `Authorization: Basic admin:Pa55w0rd`
+  — after `Basic`, `Bearer` or `token` a run with a digit in it goes.
+  Half a private key block takes the key's own lines and not the text
+  beside it: `Never deploy on Friday` above an `-----END PRIVATE KEY-----`
+  stays. It is read by the line: a line of one run of base64 is the key's
+  unless it reads as a word or a number, and a word between two lines of
+  the key goes with them; a key written in groups of one width is the
+  key's; from a line of prose only a run of twelve characters or more next
+  to the marker goes. A marker with no line of a key beside it — `The key
+  starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/` — is
+  a sentence about keys and is stored as written.
+  Blocks that are never closed are read once: 300 KB of
+  `-----BEGIN PRIVATE KEY-----` or `<private>` with no closer took 12 and
+  30 seconds, in 0.13.0 too.
+  The measure the filter is held to, as standing tests: what 0.13.0 cut is
+  cut (but the sentence after `password:`, a reference, and the word
+  `Bearer` in `token: Bearer <key>`); the owner's rules are stored as
+  written. The names 0.13.0 knew are read first, as it read them: a wider
+  rule had taken a name for a piece of another value
+  (`Authorization: password="…"`, `x_secret: a»_«TOKEN="…"`, a name of more
+  than 200 characters) and left what stood after it.
+  A rule about the header is stored as written inside markup:
+  `**Authorization: required**`, `` `Authorization: required` ``,
+  `(Authorization: required)`, `«Authorization: обязателен»`,
+  `Authorization: Optional[access_token]`,
+  `Authorization: Basic base64(login:password)`. The word is read by the
+  character: `Authorization: x(` and 8000 dots took 0.2 s, and four times
+  that for each doubling.
+  Beside half a private key block, lines that read as words go only
+  between two lines of the key: `Never` and `share` before its first line
+  stay, the marker with them (one such line before an `END` still goes: a
+  key's last line is short). Groups that are all words or capitals —
+  `Only COPY`, `Call MIKE ASAP` — are not a key. A second marker inside
+  what was cut brings nothing back. Of the key's lines folded into one,
+  a short piece before a long one goes with it.
+  After the last round of review. Headers one inside another are read
+  once: `Authorization:(` 5000 times took 10 s, and four times that for
+  each doubling — a value that was kept was searched again from its start;
+  now only a value of 256 characters or fewer is kept. A sentence after
+  `password:` goes on with a whole word of letters: `password: abcdef
+  **x1**` and `password: hunterhunter [prod]` are a value with a note
+  beside it and are cut, as 0.13.0 cut them. Markup that opened before the
+  name may close after the first word: `**Пароль: никогда** — только
+  файлом` and `_password: never_ in chat` are stored as written. A key
+  after a name goes with its marker: in `secret: -----BEGIN RSA PRIVATE
+  KEY-----` and the key's lines, the marker had been cut as the value and
+  the lines left. In `password: token: <key>` the second name is a name
+  and the key is cut. A value cut after `Authorization:` always leaves
+  its mark. Filtering `name:=[secret redacted]` again keeps the `=`.
+  The standing test of "what 0.13.0 cut is cut" no longer asks the code
+  under test what may be left, and counts what it checked.
+- **Recall cuts a long record as it did.** The mechanical note's helper had
+  taken the name of the function `auto-recall` and `tool-recall` cut titles
+  and bodies with: their lines came out a character shorter with `…` at the
+  end, and a row with no body was an error. Unreleased; found by review.
+- **SIGTERM while the recap's child is being started.** The hook's handler
+  was put in place after the child was started: a signal between the two
+  ended the hook and left the child running in a session of its own. The
+  handler is set first, and a signal that comes during the start kills the
+  child's group as soon as the child is known.
+- **Records already stored are not rewritten by the wider filter.** A record
+  given again word for word (its file imported again, its own text sent back)
+  is compared as 0.13.0 stored it: hash and approval stay. Other text is a
+  rewrite and goes through the wider filter whole; an approved record is
+  still the owner's to rewrite, and a rewrite still needs approving again.
+- **The recap's text is filtered three times**: the transcript window before
+  it goes to `claude -p`, the note before it is written, and the notes
+  `session-history` reads back into a new session (notes on disk from before
+  are not rewritten; they are filtered as they are read).
+- **The recap's `claude -p` child runs in its own process group** and is
+  killed with everything it started on its timeout, when the watchdog ends
+  the hook, and when the hook is sent SIGTERM (logged as `terminated
+  (SIGTERM)`). On Windows the child alone is killed, as before.
+- **The final recap keeps to `SKILLMEM_RECAP_MAX_PARALLEL`.** SessionEnd's
+  recap ran when every slot was busy; many sessions closed at once each
+  started a model. It waits for a slot while a call would still fit, and
+  makes none without one (`skip:busy`). `skillmem recap` by hand is not held.
+- **An import no longer holds the write lock for a whole directory.**
+  `skillmem migrate` ran as one transaction: with thousands of files, a recap
+  indexing its note beside it waited out its busy timeout (`index-failed
+  OperationalError`; the note was on disk and not in the database). A file
+  whose record already says what the file says is answered by a read, with no
+  write lock; a new or edited file is its own transaction.
+- **MCP.** `mem_learn` stores `private` by default, as storage and every other
+  surface do (it said `public`). A refused near-duplicate carries a hint:
+  `mem_update` the existing record first, `check_conflicts=false` second; an
+  answer to a call that switched the check off says so. `mem_search` and
+  `mem_recall` answer with `semantic: true|false`, and warn when nothing was
+  found without the semantic layer. A new record's slug over MCP is lowercase
+  latin letters and digits joined by `-`, `_` or single dots; records that
+  exist keep theirs, as do imported files, the owner's own and HTTP's.
+- The pending-rules file is renamed into place instead of rewritten.
 
 - **The briefing no longer asks the agent to tell you that your pinned rules
   do not fit.** The note that names the pinned rules not given in full ended
