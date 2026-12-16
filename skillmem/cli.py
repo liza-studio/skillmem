@@ -17,7 +17,7 @@ from . import storage as S
 from .export import export_all
 from .migrate import discover_claude_memory_dirs, import_dirs
 from .vault import import_vault
-from .hooks import HookCommand, renders_as_nothing
+from .hooks import RECAP_HOOK_LIMIT, HookCommand, renders_as_nothing
 
 
 def _write_secret(path: Path, text: str) -> None:
@@ -371,6 +371,10 @@ def inject(
     per_kind: int,
 ) -> None:
     """Compact title-only briefing for SessionStart hook."""
+    from . import hooks as _hooks
+    if _hooks.resumed(_hooks.read_input_if_any()):
+        _hooks._outcome(_hooks.STATUS_SKIP, "skip:resume")
+        return
     conn = _conn(ctx.obj["db_path"])
     kinds = [t.strip() for t in types.split(",") if t.strip()]
     brief = S.briefing(
@@ -526,6 +530,10 @@ def trust_cmd(ctx: click.Context, slug: str, untrust: bool) -> None:
 def recap_cmd(transcript: Path | None, force: bool) -> None:
     """Write a session recap now — by default for this project's newest transcript.
 
+    Sends the tail of the transcript's user and assistant text to a model
+    through `claude -p`, whatever SKILLMEM_NO_RECAP says (that is the hook's
+    switch).
+
     The Stop hook is rate-limited, so the closing minutes of a session may not be
     in memory yet. This is how you save them without waiting.
     """
@@ -565,47 +573,101 @@ def reindex_lexical(ctx: click.Context) -> None:
 
 
 @main.command("hooks-status")
-@click.option("--lines", default=4000, show_default=True,
+@click.option("--lines", default=4000, show_default=True, type=click.IntRange(min=1),
               help="How much of the tail of the hook log to read.")
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
 def hooks_status(lines: int, fmt: str) -> None:
-    """What the hooks have actually been doing: last run, skips, failures.
+    """What the hooks have actually been doing: runs, skips, failures.
 
     Every hook swallows its own errors so it can never break a session, which
     also means a hook that silently stopped working looks exactly like one with
     nothing to do. This is where you see the difference.
+
+    Each invocation writes one line when it ends, with a status: ok, empty
+    (nothing to show), skip or failed. The counts are those statuses over the
+    window printed first. Lines an older skillmem wrote have no status and are
+    not one per invocation: they are counted as lines, nothing more.
     """
-    from .hooks import _hook_log_path, _state_dir
+    from .hooks import (STATUS_EMPTY, STATUS_FAILED, STATUS_OK, STATUS_SKIP,
+                        _hook_log_path, _state_dir)
     log = _hook_log_path()
-    rows: list[list[str]] = []
+    total, tail = 0, []
     if log.is_file():
         with log.open(encoding="utf-8", errors="replace") as fh:
-            tail = fh.readlines()[-lines:]
-        rows = [ln.rstrip("\n").split("\t") for ln in tail if "\t" in ln]
+            everything = fh.readlines()
+        total, tail = len(everything), everything[-lines:]
+    counted = {STATUS_OK: "ok", STATUS_EMPTY: "empty", STATUS_SKIP: "skipped",
+               STATUS_FAILED: "failed"}
     per: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        if len(r) < 2:
-            continue
-        name = r[1]
-        rest = " ".join(r[3:]) if len(r) > 3 else ""
-        e = per.setdefault(name, {"runs": 0, "last": "", "last_detail": "",
-                                  "skipped": 0, "failed": 0})
-        e["runs"] += 1
-        e["last"], e["last_detail"] = r[0], rest[:120]
-        if rest.startswith("skip") or ":busy" in rest or "debounce" in rest:
-            e["skipped"] += 1
-        if ("empty/failed" in rest or rest.startswith("error")
-                or "timeout" in rest or "failed" in rest):
-            e["failed"] += 1
+    legacy: dict[str, dict[str, Any]] = {}
+    events: list[dict[str, Any]] = []
+    legacy_stamps: list[str] = []
+    unreadable = 0
+    for ln in tail:
+        ln = ln.rstrip("\n")
+        if ln.startswith("{"):
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                ev = None
+            if not (isinstance(ev, dict) and isinstance(ev.get("hook"), str)
+                    and isinstance(ev.get("status"), str)):
+                unreadable += 1
+                continue
+            events.append(ev)
+            e = per.setdefault(ev["hook"], {
+                "runs": 0, "ok": 0, "empty": 0, "skipped": 0, "failed": 0, "other": 0,
+                "last": "", "last_status": "", "last_detail": "", "last_ms": None,
+                "last_failure": None, "by_event": {}})
+            e["runs"] += 1
+            e[counted.get(ev["status"], "other")] += 1
+            reason = str(ev.get("reason") or "")[:200]
+            e["last"], e["last_status"] = str(ev.get("ts") or ""), ev["status"]
+            e["last_detail"], e["last_ms"] = reason, ev.get("ms")
+            failed = ev["status"] == STATUS_FAILED
+            if failed:
+                e["last_failure"] = {"ts": e["last"], "reason": reason,
+                                     "id": str(ev.get("id") or "")}
+            if ev.get("event"):        # Stop and SessionEnd share session-recap
+                by = e["by_event"].setdefault(str(ev["event"]), {"runs": 0, "failed": 0})
+                by["runs"] += 1
+                by["failed"] += failed
+        elif "\t" in ln:
+            r = ln.split("\t")
+            old = legacy.setdefault(r[1], {"lines": 0, "last": ""})
+            old["lines"] += 1
+            old["last"] = r[0]
+            legacy_stamps.append(r[0])
+        elif ln.strip():
+            unreadable += 1
+    # Lines land in the order hooks got to the file, not the order they ended.
+    stamps = [str(ev.get("ts") or "") for ev in events]
+    try:
+        from datetime import datetime
+        stamps.sort(key=lambda ts: datetime.fromisoformat(ts).timestamp())
+    except (ValueError, OverflowError, OSError):
+        pass            # a stamp that is not a time: file order
     report = {
         "log": str(log),
         "log_exists": log.is_file(),
         "state_dir": str(_state_dir()),
         "recap_stamps": len(list((_state_dir() / "recap-stamps").glob("*.stamp")))
         if (_state_dir() / "recap-stamps").is_dir() else 0,
-        "ledgers": len(list((_state_dir() / "injected").glob("*.txt")))
+        "ledgers": len(list((_state_dir() / "injected").glob("*.jsonl")))
         if (_state_dir() / "injected").is_dir() else 0,
+        # what the counts below were taken over: the log's tail, not all time
+        "window": {
+            "from": stamps[0] if stamps else None,
+            "to": stamps[-1] if stamps else None,
+            "events": len(events),
+            "legacy_lines": len(legacy_stamps),
+            "unreadable_lines": unreadable,
+            "lines_read": len(tail),
+            "lines_in_log": total,
+        },
         "hooks": per,
+        "legacy": {"from": legacy_stamps[0], "to": legacy_stamps[-1], "hooks": legacy}
+        if legacy else None,
     }
     if fmt == "json":
         click.echo(json.dumps(report, ensure_ascii=False, indent=2, default=str))
@@ -613,15 +675,39 @@ def hooks_status(lines: int, fmt: str) -> None:
     click.echo(f"log: {report['log']}" + ("" if report["log_exists"] else "  (MISSING)"))
     click.echo(f"state: {report['state_dir']}  stamps={report['recap_stamps']} "
                f"ledgers={report['ledgers']}")
-    if not per:
+    w = report["window"]
+    read = (f"last {w['lines_read']} of {w['lines_in_log']} lines"
+            if w["lines_read"] < w["lines_in_log"] else f"all {w['lines_in_log']} lines")
+    if events:
+        click.echo(f"window: {_as_seen(w['from'])} .. {_as_seen(w['to'])}  events={w['events']}  ({read})")
+    else:
+        click.echo(f"window: events=0  ({read})")
+    if unreadable:
+        click.echo(f"unreadable lines: {unreadable}")
+    if not per and not legacy:
         click.echo("no hook activity in the log tail — hooks may not be wired "
                    "(check `skillmem init` and ~/.claude/settings.json)")
         return
     for name, e in sorted(per.items()):
-        click.echo(f"{name:<16} runs={e['runs']:<5} skipped={e['skipped']:<5} "
-                   f"failed={e['failed']:<5} last={e['last']}")
-        if e["last_detail"]:
-            click.echo(f"{'':<16} └ {e['last_detail']}")
+        click.echo(f"{_as_seen(name):<16} runs={e['runs']:<5} ok={e['ok']:<5} empty={e['empty']:<5} "
+                   f"skipped={e['skipped']:<5} failed={e['failed']:<5}"
+                   + (f" other={e['other']}" if e["other"] else ""))
+        took = f" {e['last_ms']}ms" if isinstance(e["last_ms"], int) else ""
+        click.echo(f"{'':<16} └ last {_as_seen(e['last'])} {_as_seen(e['last_status'])}{took}"
+                   + (f": {_as_seen(e['last_detail'])}" if e["last_detail"] else ""))
+        if e["last_failure"] and e["last_status"] != STATUS_FAILED:
+            click.echo(f"{'':<16} └ last failure {_as_seen(e['last_failure']['ts'])}: "
+                       f"{_as_seen(e['last_failure']['reason'])}")
+        if e["by_event"]:
+            click.echo(f"{'':<16} └ " + "  ".join(
+                f"{_as_seen(k)}: runs={v['runs']} failed={v['failed']}"
+                for k, v in sorted(e["by_event"].items())))
+    if legacy:
+        old = report["legacy"]
+        click.echo(f"old-format lines, {_as_seen(old['from'])} .. {_as_seen(old['to'])} — "
+                   f"line counts, not invocations; no status to count failures by:")
+        for name, e in sorted(legacy.items()):
+            click.echo(f"{_as_seen(name):<16} lines={e['lines']:<5} last={_as_seen(e['last'])}")
 
 
 @main.command("export-all")
@@ -1391,8 +1477,10 @@ def _patch_settings_deny(settings_json: Path, rule: str) -> dict[str, Any]:
               help="Override path to skillmem-mcp (default: auto-detect)")
 @click.option("--hooks", "hooks_mode",
               type=click.Choice(["full", "minimal", "none"]), default="full",
-              help="full: recall/recap/guard hooks + trust deny rule; "
-                   "minimal: deny rule only; none: nothing")
+              help="full: recall/recap/guard hooks + trust deny rule (the recap hook "
+                   "sends the tail of a session's text to a model via `claude -p`); "
+                   "minimal: deny rule only; none: nothing. Hooks an earlier run "
+                   "installed are not removed.")
 @click.pass_context
 def init(
     ctx: click.Context,
@@ -1466,11 +1554,13 @@ def init(
                 # `mem_reinforce evidence=test_passed` counts only after this saw a pass
                 _hook("PostToolUse", ["hook", "test-witness"], matcher="Bash"),
                 # recap invokes `claude -p` — the timeout must cover the LLM call
-                _hook("Stop", ["hook", "session-recap"], timeout=95),
+                _hook("Stop", ["hook", "session-recap"],
+                      timeout=RECAP_HOOK_LIMIT["Stop"]),
                 # shows the owner new unapproved rules; "одобряю" approves them
                 _hook("Stop", ["hook", "pending-rules"], timeout=30),
                 # once, not rate-limited; Claude Code caps SessionEnd at 60s
-                _hook("SessionEnd", ["hook", "session-recap"], timeout=60),
+                _hook("SessionEnd", ["hook", "session-recap"],
+                      timeout=RECAP_HOOK_LIMIT["SessionEnd"]),
             ]
         report["hooks"] = hook_reports
 
@@ -1592,7 +1682,7 @@ def uninstall(ctx: click.Context, claude_code: bool, codex: bool,
             report["warnings"].append(f"body files: {exc}")
         # the database before its body files: Windows refuses to delete a file
         # another process has open, and its records were left without their text
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", ".test-witness", ".test-witness.lock"):
             f = db.with_name(db.name + suffix)
             if f.exists():
                 try:
@@ -1971,10 +2061,18 @@ def upgrade(check_only: bool, repo: str | None, token_opt: str | None,
 
 
 @main.command()
-@click.option("--strict", is_flag=True, help="Exit non-zero on any chain break.")
+@click.option("--strict", is_flag=True,
+              help="Exit non-zero on any chain break or body mismatch.")
 @click.pass_context
 def verify(ctx: click.Context, strict: bool) -> None:
-    """Verify the SHA256 hash-chain over memory_history (tamper-evidence)."""
+    """Check that the history rows still in the database chain, and that body files match.
+
+    Reports a history row that was edited or removed from the start or the
+    middle, and a body file that no longer matches its recorded hash. Does
+    not notice the newest rows cut off the end, the whole history deleted, or
+    a chain rewritten with recomputed hashes: nothing outside the database is
+    compared against.
+    """
     conn = _conn(ctx.obj["db_path"])
     checked, breaks = S.verify_history(conn)
     click.echo(f"checked {checked} history rows")
@@ -1987,7 +2085,7 @@ def verify(ctx: click.Context, strict: bool) -> None:
         click.echo("  (the stored excerpt is served instead; review and re-approve)",
                    err=True)
     if not breaks and not bad_bodies:
-        click.echo("OK: chain intact, bodies match")
+        click.echo("OK: the history rows present chain, body files match")
         return
     if not breaks:
         if strict:
@@ -2018,8 +2116,20 @@ def doctor(ctx: click.Context) -> None:
         **S.stats(conn),
         "lexical_reindex_pending": S.lexical_reindex_pending(conn),
         "semantic": _semantic_report(),
+        "sqlite": _sqlite_report(),
     }
     click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+def _sqlite_report() -> dict:
+    import sqlite3
+    report = {"version": sqlite3.sqlite_version, "status": "ok"}
+    if not S.wal_reset_fixed():
+        report["status"] = ("WARNING: this SQLite has the WAL-reset bug; sessions "
+                            "writing at one instant can corrupt the database")
+        report["hint"] = ("run skillmem on a Python built with SQLite 3.51.3 or later "
+                          "(https://sqlite.org/wal.html, section 11)")
+    return report
 
 
 def _semantic_report() -> dict:
@@ -2198,10 +2308,12 @@ def decay(ctx: click.Context, days: int) -> None:
               help="What confirms the outcome. Only outside evidence moves strength.")
 @click.pass_context
 def reinforce(ctx: click.Context, slug: str, evidence: str) -> None:
-    """Record how a skill turned out (mirrors mem_reinforce).
+    """Record how a skill turned out: the owner's side of mem_reinforce.
 
     Strength rises only on evidence from outside the agent's own judgement;
     the default `self_report` refreshes recency without rewarding anything.
+    Nothing is checked here, unlike over MCP: the evidence is taken on the
+    caller's word and every call counts.
     """
     conn = _conn(ctx.obj["db_path"])
     result = S.reinforce(conn, slug, evidence=evidence)

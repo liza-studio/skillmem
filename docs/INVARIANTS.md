@@ -32,12 +32,17 @@ reading the code.
   one caller, the UserPromptSubmit hook, and only for the exact text the Stop
   hook `pending-rules` just showed the person (`systemMessage`, read from the
   database), when their very next message is just "approve" / "одобряю".
+  A task notification Claude Code submits in between is not their message:
+  the offer stands, and the Stop that ends the turn it started displays the
+  whole offer again, rebuilt from the database.
   Claude Code runs hooks, not the agent; the deny rules
   `Bash(*skillmem hook *)` keep the agent from feeding a hook a forged prompt.
   Same strength as the TTY: accident protection, not a wall. The pending list
   lives in the state dir, which an agent with a shell can write; the Stop
   hook rewrites it before every offer, so a forgery has to land after the
-  turn ends and before the owner replies.
+  turn ends and before the owner replies, or in a turn no Stop ends (an
+  interrupted one; since task notifications stopped withdrawing the offer,
+  that includes a turn one of them started while an offer is open).
 - **Write lock**: the SQLite write lock that `storage.tx()` takes with
   `BEGIN IMMEDIATE` (storage.py:124). A nested `tx()` is a SAVEPOINT inside
   the same lock.
@@ -183,7 +188,11 @@ rendered text; an agent-controlled slug must not mark another rule seen.
 It lives in the private state directory and nowhere else: with no usable
 state directory there is no ledger, and nothing is suppressed (*r04
 review:* a fallback in the shared temp directory could be pre-created by
-anyone). An open's repairs (`_heal`) are the one change a sealed row takes
+anyone). The same holds for the session's count of showings (`shown/`),
+which keeps tool-recall from offering a record more than a set number of
+times: exact slugs of emitted rows, the private state directory only, and
+with no session id or no readable count nothing is held back. An open's
+repairs (`_heal`) are the one change a sealed row takes
 without the owner: a kind, visibility, strength or TTL no write accepts is
 moved to the nearest one it does, and an empty project, agent or session is
 stored as none, so the record's dump restores (INV-06),
@@ -1270,7 +1279,7 @@ INV-10. **(probe)**: the three inputs in INV-10.
 
 *Recommended:* one guard, not one per site. `hook_group` becomes a
 `click.Group` subclass whose `invoke` catches `Exception`, appends
-`error <hook> <type>` to `hooks.log` (`_log_line`) and exits 0. `inject` is
+`error <hook> <type>` to `hooks.log` (since 0.14 a `failed` event, `_event_end`) and exits 0. `inject` is
 wrapped the same way; its try at cli.py:347–351 then goes away. Add the
 property test from INV-10 to keep it closed.
 
@@ -1451,7 +1460,9 @@ deleted"; after a dump restore gives a pack skill another author, every
 re-install of that pack refuses it; `cat --history` prints `by=` with the
 framed author on the lines below. *Ninth review:* the hooks' fail-open
 boundary writes no `hooks.log` line, so `hooks-status` cannot tell a hook that
-failed from one never run; `skillmem search` hides `kind='note'`, `write`'s
+failed from one never run (*fixed in 0.14:* the boundary writes one event
+per invocation, with a status; none inside the recap's `claude -p` child,
+where a memory hook does nothing at all); `skillmem search` hides `kind='note'`, `write`'s
 default, by default; `find_conflicts` sends an arbitrary 32 of a text's words
 to FTS (the set varies with hash seed); `▷ ▹ ► ➤ ⊳` are not in INV-07's look-alike
 class. *Eighteenth review:* `trust` pins the hash it showed, not the
@@ -1468,7 +1479,8 @@ an insert default, decides the origin of an existing record on a text
 change (a `feedback` record becomes `derived`; *fixed at the r08 opus review*,
 with its `import-vault --kind` twin); MCP normalises a visibility
 (`" Public "`) that HTTP refuses with 422; rotating `hooks.log` loses a
-line another hook appends during the rotation. *r04 review:* an
+line another hook appends during the rotation (*narrowed in 0.14:* appends and the rotation share a
+lock a hook waits 50 ms for, then appends without it). *r04 review:* an
 agent-chosen `kind` (up to 32 characters, no newline) is shown unframed
 like the slug; a hook serving rows whose body files are missing writes a
 stderr line per row, not one (INV-10); the library `upsert` takes a bool,

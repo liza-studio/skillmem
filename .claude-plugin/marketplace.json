@@ -9,8 +9,8 @@
     {
       "name": "skillmem",
       "source": "./",
-      "description": "Self-improving skill memory for Claude Code: MCP server (9 tools) + memory hooks on five events. Requires the skillmem Python package on PATH (pip install skillmem).",
-      "version": "0.13.0",
+      "description": "Self-improving skill memory for Claude Code: MCP server (9 tools) + memory hooks on six events. Requires the skillmem Python package on PATH (pip install skillmem).",
+      "version": "0.13.1",
       "author": {
         "name": "Liza Studio"
       }

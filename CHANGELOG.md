@@ -1,6 +1,421 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
+
+Hardening: what the secret filter cuts and where it is applied, a recap child
+that cannot outlive its hook, and an import that no longer locks other
+sessions out of the database. Everything from "Four fixes from a review of
+the whole 0.14 branch" down was already on this line of code, unreleased,
+since 0.13.0.
+
+- **An SQLite older than 3.51.3 can corrupt a database two processes write
+  at one instant.** This is SQLite's WAL-reset bug (3.7.0 to 3.51.2, fixed in
+  3.51.3, backported to 3.44.6 and 3.50.7:
+  https://sqlite.org/wal.html, section 11), not skillmem's, and every earlier
+  release ran on it too. On macOS it was met on every try: an import beside
+  another writer ended in `database disk image is malformed` with SQLite
+  3.45.1, 3.49.1 and 3.50.4, and never with 3.54.1. So on macOS with such an
+  SQLite an import holds the write lock from its first write to its last, as
+  0.13.0 did; everywhere else it takes the lock per file. `skillmem doctor`
+  now names the SQLite it runs on and warns of one with the bug: the cure is
+  a Python built with SQLite 3.51.3 or later.
+- **A nested write reports the error that ended it**, not `no such
+  savepoint`; and two hook events no longer share an id on Windows when the
+  system has no entropy.
+- **A resumed session is not briefed twice.** SessionStart's `inject` and
+  `session-history` read `source` from the hook's input and print nothing on
+  `resume` (logged as `skip:resume`): the conversation being resumed already
+  holds what the first start put in. `startup`, `clear`, `compact`, `fork`,
+  an unknown value, no field and no input at all are briefed as before;
+  `mcp-guard` runs on every start.
+- **Stop's recap no longer calls a model.** After a turn the hook writes a
+  mechanical note from the transcript: the last requests, the files changed,
+  the tools used, how the last answer began, and the request that got no
+  answer, if one did. No `claude`, no slot, nothing leaves the machine, and
+  the note passes the secret filter. The model is called once, at SessionEnd,
+  and its recap replaces the mechanical note; with no free slot or no answer
+  the mechanical note stays. A note a model wrote is never replaced by a
+  mechanical one: when the session goes on after it, what was done since is
+  added below the model's text, under `## AFTER THIS RECAP (mechanical)`,
+  rewritten as the session goes on, and the model's next recap replaces
+  both. The next session is shown the beginning of both parts, within the
+  same 600 characters a note had before: below a long recap the added part
+  is no longer cut off. `SKILLMEM_RECAP_STOP_MODEL=1` brings back the model on Stop, as
+  through 0.13.0; a final recap that finds every slot busy then leaves the
+  mechanical note, where 0.13.0 ran without a slot.
+- **The secret filter cuts more.** `GITHUB_TOKEN=`, `DB_PASSWORD=`,
+  `CLIENT_SECRET=` and `*_KEY=` passed it: `\b` does not fall between `_` and
+  a letter. Also cut now: `Authorization:` values, `Bearer` / `Basic`
+  credentials, `--password X` / `--token X`, the password in
+  `scheme://user:password@host` (postgres, mysql, mongodb, redis, amqp,
+  https), `github_pat_`, `gho_`, `ghs_`, `xoxb-`, `xoxp-`, `hf_`, `пароль:`,
+  and a private key block cut in half (BEGIN without END, END without BEGIN).
+  `tokens: 12345678`, hashes, session ids, dates and amounts are left alone.
+- **The filter does not cut personal data.** E-mail addresses, phone numbers,
+  card numbers, tax and registration numbers, bank accounts, amounts,
+  Telegram ids and IP addresses are stored as written: a rule such as "send
+  mail from info@…" is the owner's own text.
+- **The filter after a review of the whole release.** A name in quotes is a
+  name: `{"password": "…"}`, `'DB_PASSWORD': '…'`, `'api_key' => '…'` and
+  `password := …` are cut. A name may begin with anything and is read in
+  either case: `PGPASSWORD=`, `MYSQL_PWD=`, `clientSecret=`, `accessToken`,
+  `SMTP_PASS=`, `aws_secret_access_key =`, `secret_key=`, `private_key:` are
+  cut; `sort_key=`, `bypass=`, `tokens:`, `password_policy=` are not.
+  In `token: Bearer <key>` the key is cut and the word `Bearer` stays; it
+  was the other way round.
+  A sentence after `password:` is not cut, in Russian or in English: after
+  a bare colon, a word written as a word with the sentence going on after it
+  is prose, and `Пароль: никогда — только файлом` or `password: always from
+  the vault` is stored as written. **This differs from 0.13.0: a password
+  made of plain words after `password:` is not caught** —
+  `password: correct horse battery staple` passes, where 0.13.0 cut its first
+  word. `password: hunter` with nothing after it, `password=hunter and more`,
+  a quoted value and a word with a digit, a sign or mixed case in it are cut
+  as before.
+  A reference to where the secret is kept is not the secret:
+  `client_secret: ${CLIENT_SECRET}`, `TOKEN=$GITHUB_TOKEN`,
+  `os.environ["API_TOKEN"]`, `process.env.API_KEY`, `{{vault_token}}` and
+  `!secret name` are left alone.
+  `Authorization: token <key>` is cut when the key has a digit in it.
+  A word after `Authorization:` is a sentence about the header:
+  `Authorization: required for every endpoint` and
+  `authorization: Optional[str]` are stored as written, and so are
+  `Authorization: ${AUTH_TOKEN}`, `token: Bearer ${TOKEN}` and
+  `secret: Basic overview of the plan`; a value with a digit, a sign or a
+  capital inside it is cut. The word has to be the whole value:
+  `Authorization: admin:Pa55w0rd` and `Authorization: abcdefgh!9` begin
+  with a word and are cut, and so is `Authorization: Basic admin:Pa55w0rd`
+  — after `Basic`, `Bearer` or `token` a run with a digit in it goes.
+  Half a private key block takes the key's own lines and not the text
+  beside it: `Never deploy on Friday` above an `-----END PRIVATE KEY-----`
+  stays. It is read by the line: a line of one run of base64 is the key's
+  unless it reads as a word or a number, and a word between two lines of
+  the key goes with them; a key written in groups of one width is the
+  key's; from a line of prose only a run of twelve characters or more next
+  to the marker goes. A marker with no line of a key beside it — `The key
+  starts with -----BEGIN OPENSSH PRIVATE KEY----- and lives in keys/` — is
+  a sentence about keys and is stored as written.
+  Blocks that are never closed are read once: 300 KB of
+  `-----BEGIN PRIVATE KEY-----` or `<private>` with no closer took 12 and
+  30 seconds, in 0.13.0 too.
+  The measure the filter is held to, as standing tests: what 0.13.0 cut is
+  cut (but the sentence after `password:`, a reference, and the word
+  `Bearer` in `token: Bearer <key>`); the owner's rules are stored as
+  written. The names 0.13.0 knew are read first, as it read them: a wider
+  rule had taken a name for a piece of another value
+  (`Authorization: password="…"`, `x_secret: a»_«TOKEN="…"`, a name of more
+  than 200 characters) and left what stood after it.
+  A rule about the header is stored as written inside markup:
+  `**Authorization: required**`, `` `Authorization: required` ``,
+  `(Authorization: required)`, `«Authorization: обязателен»`,
+  `Authorization: Optional[access_token]`,
+  `Authorization: Basic base64(login:password)`. The word is read by the
+  character: `Authorization: x(` and 8000 dots took 0.2 s, and four times
+  that for each doubling.
+  Beside half a private key block, lines that read as words go only
+  between two lines of the key: `Never` and `share` before its first line
+  stay, the marker with them (one such line before an `END` still goes: a
+  key's last line is short). Groups that are all words or capitals —
+  `Only COPY`, `Call MIKE ASAP` — are not a key. A second marker inside
+  what was cut brings nothing back. Of the key's lines folded into one,
+  a short piece before a long one goes with it.
+  After the last round of review. Headers one inside another are read
+  once: `Authorization:(` 5000 times took 10 s, and four times that for
+  each doubling — a value that was kept was searched again from its start;
+  now only a value of 256 characters or fewer is kept. A sentence after
+  `password:` goes on with a whole word of letters: `password: abcdef
+  **x1**` and `password: hunterhunter [prod]` are a value with a note
+  beside it and are cut, as 0.13.0 cut them. Markup that opened before the
+  name may close after the first word: `**Пароль: никогда** — только
+  файлом` and `_password: never_ in chat` are stored as written. A key
+  after a name goes with its marker: in `secret: -----BEGIN RSA PRIVATE
+  KEY-----` and the key's lines, the marker had been cut as the value and
+  the lines left. In `password: token: <key>` the second name is a name
+  and the key is cut. A value cut after `Authorization:` always leaves
+  its mark. Filtering `name:=[secret redacted]` again keeps the `=`.
+  The standing test of "what 0.13.0 cut is cut" no longer asks the code
+  under test what may be left, and counts what it checked.
+- **Recall cuts a long record as it did.** The mechanical note's helper had
+  taken the name of the function `auto-recall` and `tool-recall` cut titles
+  and bodies with: their lines came out a character shorter with `…` at the
+  end, and a row with no body was an error. Unreleased; found by review.
+- **SIGTERM while the recap's child is being started.** The hook's handler
+  was put in place after the child was started: a signal between the two
+  ended the hook and left the child running in a session of its own. The
+  handler is set first, and a signal that comes during the start kills the
+  child's group as soon as the child is known.
+- **Records already stored are not rewritten by the wider filter.** A record
+  given again word for word (its file imported again, its own text sent back)
+  is compared as 0.13.0 stored it: hash and approval stay. Other text is a
+  rewrite and goes through the wider filter whole; an approved record is
+  still the owner's to rewrite, and a rewrite still needs approving again.
+- **The recap's text is filtered three times**: the transcript window before
+  it goes to `claude -p`, the note before it is written, and the notes
+  `session-history` reads back into a new session (notes on disk from before
+  are not rewritten; they are filtered as they are read).
+- **The recap's `claude -p` child runs in its own process group** and is
+  killed with everything it started on its timeout, when the watchdog ends
+  the hook, and when the hook is sent SIGTERM (logged as `terminated
+  (SIGTERM)`). On Windows the child alone is killed, as before.
+- **The final recap keeps to `SKILLMEM_RECAP_MAX_PARALLEL`.** SessionEnd's
+  recap ran when every slot was busy; many sessions closed at once each
+  started a model. It waits for a slot while a call would still fit, and
+  makes none without one (`skip:busy`). `skillmem recap` by hand is not held.
+- **An import no longer holds the write lock for a whole directory.**
+  `skillmem migrate` ran as one transaction: with thousands of files, a recap
+  indexing its note beside it waited out its busy timeout (`index-failed
+  OperationalError`; the note was on disk and not in the database). A file
+  whose record already says what the file says is answered by a read, with no
+  write lock; a new or edited file is its own transaction.
+- **MCP.** `mem_learn` stores `private` by default, as storage and every other
+  surface do (it said `public`). A refused near-duplicate carries a hint:
+  `mem_update` the existing record first, `check_conflicts=false` second; an
+  answer to a call that switched the check off says so. `mem_search` and
+  `mem_recall` answer with `semantic: true|false`, and warn when nothing was
+  found without the semantic layer. A new record's slug over MCP is lowercase
+  latin letters and digits joined by `-`, `_` or single dots; records that
+  exist keep theirs, as do imported files, the owner's own and HTTP's.
+- The pending-rules file is renamed into place instead of rewritten.
+
+- **Four fixes from a review of the whole 0.14 branch.**
+  - A recap note whose index write was refused waits in a queue in the state
+    directory, and the next successful recap of any session indexes it. The
+    queue is one per state directory, not per database: with two databases
+    (`SKILLMEM_DB` per project) a recap for one took the other's note in. The
+    marker now names the database the note was for, and a recap for another
+    database leaves it alone. A marker written before this names none and is
+    taken as this database's. The marker of a database no recap runs for any
+    more stays in the queue; `skillmem migrate` on the note indexes it by hand.
+  - tool-recall read `echo "$(git push)"`, `OUT="$(docker compose up)"` and
+    `` "`git push`" `` as text in quotes and searched for nothing. What double
+    quotes substitute is a command that runs, and its words are searched like
+    any other command's. Single quotes and `\$(` substitute nothing, as in
+    the shell, and the text of a here-document inside it
+    (`git commit -m "$(cat <<'EOF' … EOF)"`) is not searched. A substitution
+    in front of a command (`OUT=$(docker compose up) make build`) is matched
+    apart from that command; the two used to be matched as one.
+  - `test-witness` took `pytest "--collect-only"`, `pytest --collect-only=yes`
+    and `cargo test "--no-run"` for test runs: the option was compared with
+    its quotes on. They witness nothing now; `pytest -k "not --help"` is
+    still a run.
+  - A hook whose watchdog thread could not be started (`can't start new
+    thread`) ended with a traceback and exit 1. It runs now, guarded by the
+    alarm alone where there is one.
+
+- **README says what `verify` checks, what leaves the machine, and where each
+  number comes from.** Three claims said more than the code does. No behaviour
+  of the package changed; one benchmark script reports more.
+  - `verify`. The README promised that it "detects any after-the-fact
+    tampering". It walks the history rows that are still there and checks
+    that each chains to the one before, and that the body files of live
+    records match their recorded hash. A row edited, or removed from the start
+    or the middle, is reported. The newest rows cut off the end, the whole
+    history deleted, rows forged onto the end, a chain rewritten with
+    recomputed hashes and a record's current text changed in place (a body
+    kept in the database) all pass:
+    there is no key and nothing is kept outside the database. The README now
+    says exactly that, in a table (*What `verify` checks*), and so does
+    `skillmem verify --help` (which also says that `--strict` exits non-zero
+    on a body mismatch, as it did). A clean result prints `OK: the history
+    rows present chain, body files match`; it was `OK: chain intact, bodies
+    match`. The check itself is unchanged; noticing a cut-off end is not
+    built.
+  - "No cloud". True of storing and searching. Not true of the session recap:
+    the `session-recap` hook, on by default, and the `skillmem recap` command
+    send the last 50 KB (20 KB at session end) of the text of the session's
+    user and assistant messages to a model through the `claude` CLI, nothing
+    redacted. The README says so next to each such claim and in the hook
+    table, with the hook's switch (`SKILLMEM_NO_RECAP=1`, which does not cover
+    the command) and when nothing is sent; `skillmem recap --help` and
+    `init --help` say it too. The Claude Code plugin's description said
+    "nothing leaves the machine"; it names the recap now. "Offline" mentions
+    the one-time model download. `init --hooks minimal` (or `none`) after a
+    full install leaves the installed hooks in place, the recap included; the
+    README says so. The hook table no longer says the recap's child runs with
+    no hooks whatever the CLI: that needs a CLI with `--settings` and a
+    settings file that could be written. And having no tools is no longer
+    called a guarantee that the summariser ignores an instruction in the
+    transcript: it limits what the instruction can do. The recap's rate
+    limit is said to hold only while its stamp file can be written.
+  - Measurements in the README. Each states its revision, search mode,
+    denominator and conditions, and says "not recorded" where that is the
+    case, which is often:
+    - the LongMemEval table (hit@5 0.871, 479 questions) was published with
+      0.9.0 (commit `5dbb70c`) and has not been updated since; the commit of
+      the run and the mode it actually ran in were not recorded, and no later
+      run of the table is. Its 0.76 s is per question and includes storing that
+      question's sessions. The current code was not run for this entry;
+    - the 0.889 that 0.13.0 reported as "unchanged" by the recap weighting
+      could not have been changed by it: the benchmark stores `document`
+      records and the weighting touches `note` and `session` only;
+    - 0/10 vs 10/10 and 0/30 vs 28/30: the control arm ran without skillmem,
+      without a `CLAUDE.md` and with Claude Code's own memory off, and in
+      the second test with file access blocked (how is not recorded). The
+      numbers show
+      that a stored fact reaches a new session; they are not a comparison
+      with another way of remembering. Scenarios, questions, database, raw
+      results, model and grading are not in the repository; `bench/ab/` is a
+      different harness;
+    - 18 → 26/30 is reported on the queries the weight was tried on.
+
+    The line "Retrieval quality is measured, not asserted" is gone.
+    `bench/ab/README.md` says the same of its own figures, and
+    `bench/README.md` asks for `hit@k`, which the script computes, not
+    `recall@k`. Not gone over:
+    numbers in released entries of this file, such as 0.13.0's 1.45 s → 0.2 s
+    for tool-recall, which has no sample size, machine or method recorded.
+  - `bench/longmemeval.py` reports what the stored turns allowed
+    (`retrieval`: `hybrid` when every turn of the evaluated questions got an
+    embedding, `bm25` when none did, `mixed` otherwise, `none` when no
+    question was evaluated; `turns_stored`,
+    `turns_embedded`, `embedding_model`). Search carries on with BM25 when the model does not
+    load, so a number could be published as hybrid without being one. It
+    also says what its time covers (`seconds_cover`): every sampled question,
+    storing included, skipped questions too.
+  - The strength bullet at the top no longer says strength rises "only" on
+    outside evidence: that holds over MCP, and the CLI, HTTP API and library
+    take the caller's word, as the table below it already said.
+  - The plugin listing said hooks on five events; there are six.
+
+  No numbers were re-measured for this entry, and no comparison with other
+  memory tools was added.
+
+- **tool-recall stays silent unless the call matches.** The whole command (or
+  path) was the query and the search is an OR of its words: every directory on
+  the way to a file, every flag and every `cd` was a term, one shared word was
+  a match, and a record could come back after every prompt of a session. On
+  one owner's database (252 feedback rows and skills the hook may show) all 60
+  of 60 made-up everyday calls matched something, a median of 80 records
+  each; with this change 32 of the same 60 do, a median of 4. Now:
+  - a Bash call is searched by the names of its commands and their plain
+    arguments. Directories, options, redirections, `VAR=value`, numbers,
+    hashes, comments, here-documents, names with a glob in them, quoted
+    text (several words, or an option's value: a message, a pattern, a
+    script) and the shell's own words (`cd`, `ls`, `cat`, `grep`, `sudo`,
+    ...) are left out; a quoted path or URL still gives its file name or
+    host, and a command line quoted for `ssh` or `sh -c` is read as a
+    command, and so is a `$(...)`, apart from the command it stands in.
+    What has a slash but does not start as a path (`deployment/shop-api`,
+    `feature/x`, `org/image:tag`) keeps its last part. A name with a dot in it (`hooks.py`, `api.example.org`,
+    `.env`) and a few known without one (`Dockerfile`, `Makefile`) are kept
+    whole. `Edit`, `Write` and `NotebookEdit` are searched by the file's
+    name, without its directories; the kind of operation is added to the
+    ranking query only;
+  - a record is shown when it holds one of the call's file names whole
+    (`hooks.py`, not `hooks.py.bak`; in its title, body or tags), or
+    at least `SKILLMEM_TOOL_RECALL_MIN_MATCH` (a share, default 0.6) of the
+    words of one of its commands, `a && b` being two, and never fewer than
+    two of them. A word matches as itself (by stem), not as a prefix: `git`
+    is not `github`. So a command that is one word (`docker ps`, an edited
+    `bin/deploy`) recalls nothing, and neither does a call with no terms
+    left (`skip:no-useful-terms`). `0` asks for any
+    one word. **The default is a first, cautious value, not fitted to labelled
+    calls yet**; expect it to change;
+  - one record is offered by tool-recall until recall of either kind has
+    shown it `SKILLMEM_TOOL_RECALL_SESSION_LIMIT` times in the session
+    (default 2, at least 1; auto-recall's showings count; auto-recall itself
+    is not limited). The count is kept by session id in the state directory
+    (`shown/`), so a session resumed under the same id continues it (Claude
+    Code 2.1.318 keeps the id for `--resume` and `--continue` in print mode;
+    other ways to resume were not checked). A count not added to for seven
+    days is deleted with the other session ledgers, and tool calls that run
+    at the same moment can each show a record once more: the limit is a
+    brake, not a guarantee. Within one prompt's turn a record is still shown
+    once, as before.
+  The event in `hooks.log` carries the numbers (words, file names, best share,
+  records that matched, records held back by the limit), not the command.
+  Not done: two-letter commands (`rm`, `gh`) are not terms; an option's value
+  given as a separate word is taken for an argument (after `sudo -u` too);
+  `ssh host cmd args` without quotes is one command with `ssh`; a quote
+  inside a `"$(...)"` ends the quoted text early; a file named by one letter
+  (`a.py`) is not looked for; a command with one long
+  argument (`git push origin feature-with-five-words`) asks a record for
+  most of those words; a here-document's body
+  and a redirection's target are not read even when they are the point.
+
+- **Session recap: time that fits each event, a child with no hooks, a stable
+  title.** The hook cut the model's time to 35 s whatever
+  `SKILLMEM_RECAP_TIMEOUT` said, and one 50 s watchdog covered both `Stop`
+  (which Claude Code gives 95 s) and `SessionEnd` (60 s). Eight calls with the
+  hook's own flags and model on one machine took 34-55 s for Stop's 50 KB of
+  transcript and 22-30 s for SessionEnd's 20 KB, so about half the Stop
+  recaps there would have timed out. Now each event has its own budget:
+  `SKILLMEM_RECAP_TIMEOUT` (default 85) for Stop and the new
+  `SKILLMEM_RECAP_TIMEOUT_FINAL` (default 45) for SessionEnd, each acting up
+  to what the hook can afford: the answer is needed 75 s after a Stop hook
+  starts and 40 s after a SessionEnd one, which leaves 15 s for the note's
+  lock, the write and the index before the hook's watchdog (90 s and 55 s),
+  5 s before Claude Code's own limit. So inside the hook a value above 75
+  (Stop) or 40 (SessionEnd) changes nothing, the defaults included, and the
+  two limits are not configurable: they are the timeouts `init` and the
+  plugin install, and a `settings.json` with other timeouts is not read.
+  Time the hook spent waiting for a lock comes out of the model's share, a
+  retry gets what is left of the same deadline (none with under 3 s left),
+  and with under 5 s left at the start the model is not called
+  (`timeout before the model call`). The index waits for
+  a busy database only as long as the watchdog leaves. `skillmem recap` by
+  hand is not held to any of this.
+  The summariser's `claude -p` is started with `disableAllHooks` (checked on
+  Claude Code 2.1.318: four hook events without it, none with it), next to
+  the flags that take its tools and MCP servers away; a CLI without
+  `--settings` gets the recap without that flag (`no-hooks-unsupported` in
+  the event). Either way no skillmem hook does anything in that child any
+  more (no recall, no database, no line in `hooks.log`), so its runs are not
+  counted with the owner's. The note's title is `Session recap <date>
+  (<session>)`, the same for every rewrite; it used to be the first line of
+  the model's answer, whatever that was. A refused index write now names the
+  step and SQLite's error, not just the exception:
+  `index-failed DatabaseError SQLITE_CORRUPT_VTAB phase=import`. The note
+  stays on disk with a marker in the state directory (`recap-unindexed/`,
+  put there before the note is written, so a hook killed between the write
+  and the index leaves it too), and it is indexed, without a model call, by the session's next
+  `session-recap` run of any outcome (a rate-limited Stop included) or after
+  any session's next successful recap; until one of those, `skillmem migrate`
+  does it by hand. An unknown optional flag is dropped alone, so a CLI
+  without `--no-session-persistence` still runs without hooks.
+
+- **`hooks-status` counts by status, not by words in a line.** It called a
+  hook failed when its log line contained `timeout`, `failed` or `error`, so a
+  recalled slug such as `skill-retry-on-timeout` was a failure; a recap timeout
+  wrote two lines and was two failures; a hook that left early or crashed wrote
+  none. Every invocation now writes one JSON line to `hooks.log` when it ends:
+  an id, the hook, the Claude Code event (`Stop` and `SessionEnd` are told
+  apart), the session, a status (`ok`, `empty`, `skip`, `failed`), the reason
+  and the duration. A crash and the hook's own watchdog are `failed` events.
+  The report, text and JSON, starts with the window it counted over (first and
+  last event, number of events, how much of the log was read). Lines from an
+  older version are shown as line counts only: they have no status and are not
+  one per invocation. The log is no longer TSV; a script that parsed it reads
+  JSON lines now. A recall whose search itself failed is `failed`, not an
+  empty result; a recap with no `claude` on PATH is `failed`, not a skip.
+  `inject` and `skillmem recap` (event `Manual`) write events too. Appends and
+  the log's rotation share a lock, so a rotation does not drop a line another
+  hook wrote meanwhile, unless that hook waited 50 ms for the lock and went
+  ahead without it; the count of dedup ledgers reads the files recall writes.
+  Still no line: a hook killed from outside (Claude Code's own timeout), a
+  hook run with no `HOME`, and a watchdog firing while the line is being
+  written. `skillmem recap` reports a timeout as a timeout, not
+  as `model-failed rc=-1`.
+
+- **auto-recall leaves Claude Code's own messages alone.** A finished
+  background command and a subagent's report reach `UserPromptSubmit` as a
+  `<task-notification>` block: each was searched like a question from the
+  owner, reset the session's dedup ledger and withdrew the rules
+  `pending-rules` had just offered. The recap's `claude -p` child submits the
+  recap instructions, and got memory recalled into the summariser's context.
+  A prompt that is nothing but task notifications is now skipped before any
+  of that (`skip:service-message` in `hooks.log`), and so is the whole recap
+  prompt inside the recap's child (marked `SKILLMEM_RECAP_CHILD=1`). A prompt with the
+  owner's words before, after or between pasted notifications is the owner's
+  and works as before; so is the recap text pasted into a session.
+  `pending-rules` keeps an unanswered offer through the turn a notification
+  starts: every Stop until the owner speaks shows it again, in full, with
+  anything that turn saved, and "approve" covers what the last Stop
+  displayed (a second Stop in one turn repeats it too). Shapes taken from Claude Code 2.1.318 (`completed` notifications
+  only), which escapes `<` in a subagent's report; the payload has no flag
+  for them, so a message the owner pastes that is only such a block is
+  skipped too, and a CLI that does not escape gets the old behaviour for a
+  report quoting the tags. `verify-gate` still reads these messages.
 
 - **`test_passed` over MCP has to be witnessed.** `mem_reinforce` took it on the
   agent's word. A new PostToolUse hook on Bash, `test-witness`, records when a
@@ -8,8 +423,53 @@
   is recorded as `self_report`, strength stays put and the response has a
   `warning`. Run `skillmem init --claude-code` again to get the hook: without
   it (and on other MCP clients) `test_passed` never raises strength. CLI,
-  library and HTTP callers are unchanged. `diff_accepted` and `user_confirmed`
-  remain unwitnessed claims.
+  library and HTTP callers are unchanged.
+
+- **One test run confirms one skill, once, in the session that ran it; the
+  agent's word for a diff or for the owner raises nothing over MCP.** The
+  witness above was a time stamp beside the database: for ten minutes after
+  one green run every `mem_reinforce(test_passed)` counted, for any skill,
+  from any session on that database, as often as it was called. Now:
+  - the hook records each run with the tool call's id and the session id
+    Claude Code hands it; the MCP server takes only runs of its own session
+    (`CLAUDE_CODE_SESSION_ID`, which Claude Code 2.1.318 sets for a stdio
+    server). A run the harness gave no session (Claude Code always gives
+    one) backs any server on that database, and one it gave no id gets an
+    id of its own, so the same event delivered twice without an id is two
+    runs; a server that was told no session cannot take a session's run,
+    so on a Claude Code that does not set the variable `test_passed` raises
+    nothing. Not checked: whether the variable follows `/clear` or `/resume`
+    inside a running interactive session;
+  - a run is spent in the transaction that moves the strength (new table
+    `evidence_used`, created on open; no schema version change): a second
+    call, a parallel one, another skill or a restarted server gets
+    `self_report`. Two skills confirmed by one test run take two runs;
+  - a run older than the skill's last change (its text or its metadata)
+    does not confirm it, since it tested something else: saving or editing a
+    skill and then reporting the run that preceded it is a `self_report`.
+    Both times are kept to the second, and a run in the second of the change
+    counts;
+  - hooks write the witness file one at a time (a lock file beside it, waited
+    for one second at most: a hook that cannot have it records no run), keep
+    the runs still inside the ten minutes and drop expired ones. An id seen
+    again keeps its first time. The file is readable by its owner only (one
+    left by the earlier hook is replaced), only a regular file is read or
+    appended to, and `uninstall --purge-db` removes it with the database;
+  - `diff_accepted` and `user_confirmed` over MCP are recorded as
+    `self_report`: nothing on that surface can tell them from the agent's
+    opinion. The owner records them with `skillmem reinforce <slug>
+    --evidence user_confirmed`. In the library, `runs=` back `test_passed`
+    only;
+  - whatever is not backed keeps the `self_report` behaviour (recency and
+    `access_count` move, strength and `confirmed_count` do not) and the
+    response's `warning` says which of these it was. A backed call returns
+    the run as `evidence_id`.
+  The CLI, the library and the HTTP API are still not checked: they take all
+  three kinds on the caller's word and count every call (`S.reinforce` takes
+  the runs as `runs=`; without them it is the old behaviour). An agent with a
+  shell can still fake a run, or call the CLI. Restart running MCP servers
+  after the update: one started from the code before this change reads only
+  the witness file's date and still counts a run any number of times.
 
 ## 0.13.0
 

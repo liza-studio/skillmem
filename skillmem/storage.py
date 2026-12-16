@@ -16,12 +16,13 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Any, Iterable, Iterator
+from typing import Callable, Any, Iterable, Iterator, NamedTuple, Sequence
 
 from platformdirs import user_data_dir
 
@@ -40,15 +41,13 @@ import re as _re  # noqa: E402 — needed early for module-level patterns
 
 _CYRILLIC = _re.compile(r"[А-Яа-яЁё]")
 _WORD_RE = _re.compile(r"[\wа-яё]+", _re.IGNORECASE | _re.UNICODE)
-_PRIVATE_BLOCK = _re.compile(r"<private>.*?</private>", _re.DOTALL)
+_PRIVATE_OPEN, _PRIVATE_CLOSE = _re.compile("<private>"), _re.compile("</private>")
 _API_KEY = _re.compile(
     r"\b(sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,})\b"
 )
 # Extended secret patterns. High-precision — low false-positive risk.
-_PEM_KEY = _re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-    _re.DOTALL,
-)
+_PEM_OPEN = _re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_CLOSE = _re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _AWS_KEY = _re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _TG_BOT_TOKEN = _re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_\-]{32,}\b")
 _JWT = _re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")
@@ -59,6 +58,100 @@ _SECRET_ASSIGN = _re.compile(
     r"""(?i)\b(password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token)\b"""
     r"""(\s*[:=]\s*)(["']?)(?!\[[a-z\-]+ redacted\])([^\s"',;]{6,})(["']?)""",
 )
+# 0.13.1. Every pattern starts at a fixed word or at the start of a run and is
+# bounded after it: the filter reads hook input, where a regex that goes
+# quadratic on a 300 KB paste is a hook that hangs.
+# A block the transcript window cut in half: BEGIN with no END, END with no
+# BEGIN. What goes with the marker is the key's own lines beside it and not
+# the prose around them: `Never deploy on Friday` above an END and `and lives
+# in keys/` after a BEGIN stay. A marker with no line of a key beside it is a
+# sentence about keys and stays too.
+_PEM_HALF = _re.compile(r"-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----")
+_PEM_RUN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+# between the lines: a newline, or `\n` as JSON writes it; an encrypted
+# key's two headers
+_PEM_GAP = _re.compile(r"(?:\s|\\[nrt])*(?:(?:Proc-Type|DEK-Info):[^\n\\]{0,200}(?:\s|\\[nrt])*)*")
+# what a key's lines are written with, and the same read piece by piece:
+# a run of base64, the end of a line, the space inside a line
+_PEM_BODY = _re.compile(r"(?:[A-Za-z0-9+/= \t\r\n]|\\[nrt])*")
+_PEM_TOKEN = _re.compile(r"([A-Za-z0-9+/=]+)|(\r\n?|\n|\\[nr])|(?:[ \t]|\\t)+")
+_TOKEN_PREFIX = _re.compile(
+    r"\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsur]_[A-Za-z0-9]{30,}"
+    r"|xox[abeprs]-[A-Za-z0-9\-]{10,}|hf_[A-Za-z0-9]{20,})")
+# GITHUB_TOKEN=, db_password=, PGPASSWORD=, clientSecret=, SMTP_PASS=, пароль: —
+# the name ends in a secret's word and may begin with anything (`\b` does not
+# fall between `_` and a letter, which is how these passed _SECRET_ASSIGN).
+# The prefix is bounded: a run is read once, from its start. A key is a
+# secret by its kind (`secret_key`, `apiKey`) or in capitals, as the
+# environment writes it: `sort_key=created_at` is not one. `pass` is a word of
+# its own after `_` or `-`: `bypass=` is not a password.
+_SECRET_ASSIGN_WIDE = _re.compile(
+    r"""(?i)(?<![\w\-])"""
+    r"""([\w\-]{0,200}?(?:password|passwd|pwd|secret|token|пароль|[_\-]pass"""
+    r"""|(?:api|secret|private|access|auth|signing|encryption)[_\-]?key)"""
+    r"""|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_KEY))"""
+    # "password": "…" in JSON, 'password': '…' in a dict, 'password' => '…'
+    # `:=` is read whole or not at all: scrubbing `name:=[secret redacted]`
+    # again does not take `=[secret` for a value
+    r"""(["']?\s*(?::=|=>|:(?!=)|=(?!>))\s*)(["']?)(?!\[[a-z\-]+ redacted\])"""
+    r"""([^\s"',;]{6,}|(?:basic|token)(?=[ \t]+(?:[^\s"',;]{8}|\[[a-z\-]+ redacted\])))(["']?)""",
+)
+# `token: Bearer <key>`: the scheme's word is not the value, what follows it is
+_SCHEME_WORD = _re.compile(r"(?i)(?:bearer|basic|token)\Z")
+_AFTER_SCHEME = _re.compile(r"""[ \t]+(\[[a-z\-]+ redacted\]|[^\s"',;]{8,})""")
+# `Пароль: никогда — только файлом`, `password: always from the vault`: after a
+# colon, a word written as a word and more of the sentence after it. A
+# password made of plain words is not told from a sentence and passes too:
+# the owner's decision, 0.13.1 — his rules are not to be cut.
+# The sentence goes on with a whole word of letters: `abcdef **x1**` and
+# `hunterhunter [prod]` are a value and a note beside it. Markup may close
+# after the first word when it opened before the name: `**Пароль: никогда**`.
+_PROSE_WORD = _re.compile(r"([^\W\d_]+)[.!?…]*([*`_~»)]{0,3})[.!?…]*\Z")
+_PROSE_AFTER = _re.compile(r"[,;]?[ \t]+(?:[—–\-][ \t]+)?[(«*`_~]{0,3}[^\W\d_]+(?!\w)")
+_PROSE_OPENER = str.maketrans("»)", "«(")
+# `password: token: <key>`: what stands after the name is a name itself, with
+# a value of its own after it. 0.13.0 cut the second name and left the key.
+_NAME_AS_VALUE = _re.compile(
+    r"""(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token|access[_\-]?token|пароль)"""
+    r"""(?::=|=>|[:=])\Z""")
+_VALUE_AHEAD = _re.compile(r"""\s*["']?[^\s"',;]{6}""")
+# where the secret is kept, not the secret: ${VAR}, $VAR, $(cmd), {{ var }},
+# os.environ[…], os.getenv(…), process.env.X, !secret name
+_REFERENCE = _re.compile(
+    r"""\$\{[A-Za-z_][A-Za-z0-9_.]{0,200}\}\Z|\$[A-Z_][A-Z0-9_]{0,200}\Z|\$\("""
+    r"""|\{\{[^{}]{1,200}\}\}\Z|os\.environ(?:[\[.(]|\Z)|os\.getenv(?:\(|\Z)"""
+    r"""|process\.env\.[A-Za-z_][A-Za-z0-9_]{0,200}\Z|!secret\Z""")
+# --password X, --token X; not another option or a variable's name after it
+_SECRET_FLAG = _re.compile(
+    r"""(?i)(--(?:[a-z0-9]+-){0,4}(?:password|passwd|token|secret|api-key)\s+["']?)"""
+    r"""(?![\-$\[])([^\s"',;]{4,})""")
+# `Authorization: required for every endpoint`, `authorization: Optional[str]`,
+# `**Authorization: required**`: the value is a word and nothing else — the end
+# of a sentence or of the markup after it, or brackets with names in them.
+# `admin:Pa55w0rd` begins with a word and is not one. Read by the character
+# (see _plain_word): no sign stands in two places of a pattern.
+_WORD_HEAD = _re.compile(r"[^\W\d_]+")
+_CALL_DIGITS = _re.compile(r"\d+(?=\()")            # `base64(login:password)`
+_BEFORE_WORD, _AFTER_WORD = "*`_~«([", frozenset(".:!?…*`_~»")
+_IN_BRACKETS = frozenset("_|.:-")
+# `Authorization: password="…"`: what follows the header is a name of its own
+_MARK_HEAD = _re.compile(r"\[[a-z\-]{1,20}\Z")       # `[secret` of `[secret redacted]`
+_AUTH_KEPT_MAX = 256
+_NAMED_TAIL = _re.compile(
+    r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|token)\s*[:=]\Z")
+# `Authorization: token <key>` (GitHub, DRF), `Authorization: Basic user:pass`:
+# the scheme's word, then a run with a digit in it
+_AUTH_HEADER = _re.compile(
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?"""
+    r"""(?:(?:token|bearer|basic)[ \t]+(?=[^\s"',;]{0,4096}\d))?)"""
+    r"""(?!bearer\b|basic\b|\[)([^\s"',;]{8,})""")
+# "Basic settings" is prose: a credential has a digit, a case change or padding
+_AUTH_SCHEME = _re.compile(
+    r"(?i)\b(bearer|basic)(\s+)(?=[A-Za-z0-9._~+/\-]{0,4096}(?-i:\d|[a-z][A-Z]|=))"
+    r"([A-Za-z0-9._~+/=\-]{16,})")
+# scheme://user:password@host — postgres, mysql, mongodb, redis, amqp, https
+_URL_PASSWORD = _re.compile(
+    r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^\s:/@]{0,64}):([^\s@/]{1,256})@")
 _WIKILINK = _re.compile(r"\[\[([^\]\n]+?)\]\]")
 
 
@@ -119,6 +212,15 @@ def _env_int(name: str, default: int) -> int:
 
 import uuid as _uuid
 
+
+def wal_reset_fixed(version: tuple[int, ...] = sqlite3.sqlite_version_info) -> bool:
+    """False for an SQLite with the WAL-reset bug (3.7.0 to 3.51.2; fixed in
+    3.51.3, backported to 3.44.6 and 3.50.7): two connections that write or
+    checkpoint at one instant can corrupt the database
+    (https://sqlite.org/wal.html, section 11)."""
+    v = tuple(version[:3])
+    return v >= (3, 51, 3) or (3, 50, 7) <= v < (3, 51) or (3, 44, 6) <= v < (3, 45)
+
 # Embeddings asked for inside a transaction, by connection: computed after the
 # outermost COMMIT, so the model never runs under the write lock.
 _deferred_embeddings: dict[int, list[tuple[Any, ...]]] = {}
@@ -136,8 +238,14 @@ def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             yield conn
             conn.execute(f"RELEASE {sp}")
         except BaseException:
-            conn.execute(f"ROLLBACK TO {sp}")
-            conn.execute(f"RELEASE {sp}")
+            try:
+                conn.execute(f"ROLLBACK TO {sp}")
+                conn.execute(f"RELEASE {sp}")
+            except sqlite3.Error:
+                # SQLite ends the whole transaction by itself on some errors
+                # (corrupt, full, I/O): the savepoint went with it, and "no
+                # such savepoint" was reported in place of what went wrong
+                pass
             raise
         return
 
@@ -245,6 +353,18 @@ CREATE INDEX IF NOT EXISTS idx_history_slug ON memory_history(slug);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
+);
+
+-- Outside evidence already counted: one id moves strength once. The row is
+-- written in the transaction that moves it (reinforce). Idempotent CREATE.
+CREATE TABLE IF NOT EXISTS evidence_used (
+    evidence     TEXT NOT NULL,           -- the kind: test_passed
+    evidence_id  TEXT NOT NULL,           -- the harness's id of the run
+    slug         TEXT NOT NULL,           -- the skill it confirmed
+    content_hash TEXT,                    -- ... as its text was then
+    session_id   TEXT,                    -- the session the run was seen in
+    used_at      INTEGER NOT NULL,
+    PRIMARY KEY (evidence, evidence_id)
 );
 
 -- Phase 4 groundwork: recall traces. One row per recall event records which
@@ -884,15 +1004,281 @@ class MemoryItem:
 
 
 def scrub(text: str) -> str:
-    text = _PRIVATE_BLOCK.sub("[private redacted]", text)
-    text = _PEM_KEY.sub("[private-key redacted]", text)
+    """What is stored, and what a hook passes on, in place of ``text``."""
+    text = _scrub_blocks_0_13(text)
+    # What 0.13.0 cut is cut, and first: a wider rule after this one may read
+    # a name as a piece of another value (`x_secret: a»_«TOKEN="…"`) and
+    # leave what stood after it.
+    text = _scrub_named(text, _SECRET_ASSIGN, scheme=False)
+    if "PRIVATE KEY-----" in text:     # what is left is half a block
+        text = _scrub_half_pem(text)
+    text = _TOKEN_PREFIX.sub("[api-key redacted]", text)
+    text = _URL_PASSWORD.sub(r"\1:[secret redacted]@", text)
+    text = _scrub_auth(text)
+    text = _AUTH_SCHEME.sub(r"\1\2[secret redacted]", text)
+    text = _SECRET_FLAG.sub(r"\1[secret redacted]", text)
+    return _scrub_assign(text)
+
+
+def _plain_word(value: str) -> bool:
+    """`required`, `Optional[str]`, `обязателен.`: the whole value is a word,
+    not a credential — that has a digit, a sign or a capital inside."""
+    at = len(value) - len(value.lstrip(_BEFORE_WORD))
+    depth = value.count("(", 0, at) + value.count("[", 0, at)
+    head = _WORD_HEAD.match(value, at)
+    if head is None or not (head[0].islower() or head[0].istitle() or head[0].isupper()):
+        return False
+    call = _CALL_DIGITS.match(value, head.end())
+    for char in value[call.end() if call else head.end():]:
+        if char in "[(":
+            depth += 1
+        elif char in "])":
+            depth = max(depth - 1, 0)
+        elif not (char in _AFTER_WORD or depth and (char.isalpha() or char in _IN_BRACKETS)):
+            return False
+    return True
+
+
+def _scrub_auth(text: str) -> str:
+    out, at, pos = [], 0, 0
+    while (m := _AUTH_HEADER.search(text, pos)) is not None:
+        new = _auth_value(m)
+        if new == m[0]:
+            pos = m.start(2)        # a value that is kept may begin a header itself
+            continue
+        out += [text[at:m.start()], new]
+        at = pos = m.end()
+    return "".join(out) + text[at:] if out else text
+
+
+def _auth_value(m: _re.Match[str]) -> str:
+    """What follows `Authorization:` goes, unless it is a word of a sentence
+    about the header or a reference to where the credential is kept."""
+    value = m[2]
+    mark = _MARK_HEAD.search(value, max(0, len(value) - 24))
+    if mark and m.string.startswith(" redacted]", m.end()):
+        value = value[:mark.start()]    # it ends where a value was cut before
+    else:
+        mark = None
+    if not value:
+        return m[0]
+    # A kept value is searched again from its start (see _scrub_auth), so
+    # only a short one is kept: no word, reference or name is this long.
+    if len(value) <= _AUTH_KEPT_MAX:
+        if _REFERENCE.match(value) or _plain_word(value):
+            return m[0]
+        if _NAMED_TAIL.search(value, max(0, len(value) - 16)):
+            return m[0]             # the value is past it: the rule of names takes it
+    return m[1] + ("" if mark else "[secret redacted]") + m[2][len(value):]
+
+
+def _key_run(run: str) -> bool:
+    """A run of base64 that does not read as a word or a number: a key's has
+    a digit, a sign or a capital inside."""
+    return not (run.lstrip("+").isdigit()
+                or run.isalpha() and (run.islower() or run.istitle()))
+
+
+def _key_group(run: str) -> bool:
+    """One of a line's groups that no note has: `vQIB`, `9w0B`. `COPY` and
+    `ASAP` a note has."""
+    return _key_run(run) and not (run.isalpha() and run.isupper())
+
+
+def _pem_lines(text: str, start: int, end: int) -> list[list[tuple[int, int]]]:
+    """``text[start:end]``, which is base64, spaces and line ends, as lines
+    of runs."""
+    lines: list[list[tuple[int, int]]] = [[]]
+    for token in _PEM_TOKEN.finditer(text, start, end):
+        if token[1]:
+            lines[-1].append(token.span())
+        elif token[2]:
+            lines.append([])
+    return lines
+
+
+def _pem_line(text: str, runs: list[tuple[int, int]], mixed: bool, forward: bool) -> tuple[int, bool]:
+    """How many of a line's runs, counted from the marker's side, are the
+    key's, and whether the key may go on past this line.
+
+    A line of one run is the key's unless the run reads as a word — and then
+    it may still stand between two lines of the key. A line of several runs is
+    a key written in groups when the groups are of one width and one of them
+    is not a word; groups that are all words are left unless the key goes on
+    past them. Any other line is prose, with other text on it (``mixed``) or
+    without: of it only long runs on the marker's side go, the key folded
+    into the line of a note."""
+    words = [text[a:b] for a, b in runs]
+    if not mixed:
+        if len(words) <= 1:
+            return (1 if words and _key_run(words[0]) else 0), True
+        width = len(words[0])
+        if width >= 4 and all(len(w) == width for w in words[:-1]) and len(words[-1]) <= width:
+            # groups that all read as words may stand between two such lines
+            return (len(words) if any(_key_group(w) for w in words) else 0), True
+    taken = 0
+    for count, word in enumerate(words if forward else reversed(words), 1):
+        if not _key_run(word):
+            break
+        if len(word) >= 12:
+            taken = count
+        elif mixed:             # with nothing else on the line, a short piece
+            break               # before a long one is the key's too
+    return taken, False
+
+
+def _scrub_half_pem(text: str) -> str:
+    """A BEGIN with no END takes the key's lines after it, an END with no
+    BEGIN those before it. Each character is read once: what is read for a
+    marker ends at the marker before it."""
+    out, at, floor = [], 0, 0
+    for m in _PEM_HALF.finditer(text):
+        start, end = m.span()
+        if start < at:              # a marker inside what was just cut
+            continue
+        forward = m[0].startswith("-----BEGIN")
+        if forward:
+            first = _PEM_GAP.match(text, end).end()  # type: ignore[union-attr]
+            last = _PEM_BODY.match(text, first).end()  # type: ignore[union-attr]
+            edge = last < len(text)
+        else:
+            first = last = start
+            while first > floor:
+                char = text[first - 1]
+                if not (char in _PEM_RUN_CHARS or char in " \t\r\n"
+                        or char == "\\" and first < last and text[first] in "nrt"):
+                    break
+                first -= 1
+            edge = first > floor
+        floor = end
+        lines = _pem_lines(text, first, last)
+        # Lines that read as words go with the key only between two of its
+        # lines. Before its first line they are a note's and stay, the marker
+        # with them — but for one before an END: a key's last line is short
+        # and may read as a word, its first never does.
+        reach = near = None
+        words = 0 if forward else -1
+        for index in (range(len(lines)) if forward else reversed(range(len(lines)))):
+            runs, mixed = lines[index], False
+            if edge and index == (len(lines) - 1 if forward else 0):
+                # the line goes on, past what a key is written with. A quote
+                # or a full stop there ends the line as a line end does; a
+                # space and more text, or a longer word the run is a piece of
+                # (`build_id9`), make it a line of prose
+                beyond = text[last] if forward else text[first - 1]
+                touching = bool(runs) and (runs[-1][1] == last if forward else runs[0][0] == first)
+                mixed = not touching or beyond.isalnum() or beyond in "_-["
+            taken, further = _pem_line(text, runs, mixed, forward)
+            if taken:
+                reach = runs[taken - 1][1] if forward else runs[len(runs) - taken][0]
+                if near is None:
+                    near = (start if forward else end) if words <= 0 else (
+                        runs[0][0] if forward else runs[-1][1])
+            elif runs and near is None:
+                words += 1
+            if not further:
+                break
+        if reach is None or near is None:
+            continue
+        start, end = (near, reach) if forward else (reach, near)
+        out += [text[at:start], "[private-key redacted]"]
+        at, floor = end, max(end, floor)
+    return "".join(out) + text[at:] if out else text
+
+
+def _scrub_assign(text: str) -> str:
+    """``name = value`` for a name that is a secret's, as the environment
+    and the config files write them."""
+    return _scrub_named(text, _SECRET_ASSIGN_WIDE)
+
+
+def _scrub_named(text: str, pattern: _re.Pattern[str], scheme: bool = True) -> str:
+    """The value goes; the name, the separator and the quotes stay. Not the
+    scheme's word in ``token: Bearer <key>``, which 0.13.0 took for the value
+    and left the key: the key after it goes (``scheme``), or the name is left
+    to a later rule. Not a sentence and not a reference."""
+    out, at, pos = [], 0, 0
+    while (m := pattern.search(text, pos)) is not None:
+        # the search goes on after what was read, and after what was cut: a
+        # name inside a cut is not read as a name, nor is what follows it lost
+        pos = max(m.end(), pos + 1)
+        start, end = m.span(4)
+        if m[4][-1] in ":=" and _NAME_AS_VALUE.match(m[4]) and _VALUE_AHEAD.match(text, m.end()):
+            pos = start             # read as a name, whatever is cut after it
+            continue
+        if _SCHEME_WORD.match(m[4]):
+            if not scheme:
+                continue
+            after = _AFTER_SCHEME.match(text, end)
+            if after and after[1].endswith(":") and _plain_word(after[1]):
+                continue            # a name or a word before a colon: not the key
+            if after and after[1].startswith("["):
+                continue            # already cut, by the scheme's own rule
+            if after and _REFERENCE.match(after[1]):
+                continue            # `token: Bearer ${TOKEN}`
+            # `secret: Basic overview of the plan` is left to the rule of prose
+            if after and not (_plain_word(after[1]) and _PROSE_AFTER.match(text, after.end())):
+                start, end = after.span(1)
+        if start == m.start(4) and (_REFERENCE.match(m[4]) or _is_prose(m, text)):
+            continue
+        if not scheme and _PEM_HALF.match(text, start):
+            continue                # half a key after the name: its own rule takes it whole
+        if (_MARK_HEAD.search(text, max(start, end - 24), end)
+                and text.startswith(" redacted]", end)):
+            end += len(" redacted]")    # the run ends in a cut made before: one mark
+        out += [text[at:start], "[secret redacted]"]
+        at = end
+        pos = max(pos, at)
+    return "".join(out) + text[at:] if out else text
+
+
+def _is_prose(m: _re.Match[str], text: str) -> bool:
+    """A sentence after the name, not a value: `Пароль: никогда — только
+    файлом`, `password: always from the vault`. Only after a bare colon, only
+    a word written as a word, and only with the sentence going on after it —
+    `=`, quotes, a digit or a sign in the word, mixed case, or nothing after
+    it, and it is a value."""
+    word = _PROSE_WORD.match(m[4])
+    if word is not None and word[2]:
+        opener = word[2][::-1].translate(_PROSE_OPENER)
+        if not (text.endswith(opener, 0, m.start(1)) or m[1].startswith(opener)):
+            return False
+    return (word is not None and m[2].strip() == ":" and not m[3] and not m[5]
+            and (word[1].islower() or word[1].istitle() or word[1].isupper())
+            and _PROSE_AFTER.match(text, m.end()) is not None)
+
+
+def _scrub_0_13(text: str) -> str:
+    """The filter as it was through 0.13.0. A record stored then is compared
+    with it (see upsert): the wider filter is for text that is new."""
+    text = _scrub_blocks_0_13(text)
+    # keep the key name and separator, mask only the value
+    return _SECRET_ASSIGN.sub(r"\1\2\3[secret redacted]\5", text)
+
+
+def _cut_blocks(text: str, opener: _re.Pattern[str], closer: _re.Pattern[str],
+                mark: str) -> str:
+    """``opener.*?closer`` replaced by ``mark``, to the character what the one
+    pattern did, read once: an opener with no closer after it ends the search,
+    where the pattern looked to the end of the text from every opener."""
+    out, at = [], 0
+    while True:
+        begin = opener.search(text, at)
+        end = closer.search(text, begin.end()) if begin else None
+        if begin is None or end is None:
+            break
+        out += [text[at:begin.start()], mark]
+        at = end.end()
+    return "".join(out) + text[at:] if out else text
+
+
+def _scrub_blocks_0_13(text: str) -> str:
+    text = _cut_blocks(text, _PRIVATE_OPEN, _PRIVATE_CLOSE, "[private redacted]")
+    text = _cut_blocks(text, _PEM_OPEN, _PEM_CLOSE, "[private-key redacted]")
     text = _API_KEY.sub("[api-key redacted]", text)
     text = _AWS_KEY.sub("[aws-key redacted]", text)
     text = _TG_BOT_TOKEN.sub("[tg-token redacted]", text)
-    text = _JWT.sub("[jwt redacted]", text)
-    # keep the key name and separator, mask only the value
-    text = _SECRET_ASSIGN.sub(r"\1\2\3[secret redacted]\5", text)
-    return text
+    return _JWT.sub("[jwt redacted]", text)
 
 
 # --------------------------------------------------------------------------- #
@@ -1376,7 +1762,7 @@ _RESTORED = frozenset({"freshness_until", "strength", "origin", "owner_seal", "u
 SURFACES: dict[str, dict[str, Any]] = {
     "cli":     {"names": {"kind", "project", "ttl_days", "agent", "tags"}, "approves": True},
     "mcp":     {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
-                "agents": True},
+                "agents": True, "new_slug": True},
     "http":    {"names": {"kind", "project", "visibility", "tags", "topics", "ttl_days"},
                 "agents": True},
     "dump":    {"names": _META | _RESTORED, "restores": True},
@@ -1387,6 +1773,23 @@ SURFACES: dict[str, dict[str, Any]] = {
     "library": {"names": _META | _RESTORED},
 }
 
+
+
+# What an agent may name a NEW record over MCP. The rows that are there keep
+# their slugs (read, updated, reinforced as before), and so do files the
+# owner's memory directory is imported from, whose names are not the agent's
+# to pick. HTTP keeps the slugs it has always taken (`a/b` is addressable there).
+_NEW_SLUG = _re.compile(r"[a-z0-9]+(?:(?:[_-]+|\.)[a-z0-9]+)*\Z")
+NEW_SLUG_MAX = 120
+
+
+def _check_new_slug(slug: str) -> None:
+    if len(slug) > NEW_SLUG_MAX or not _NEW_SLUG.match(slug):
+        raise ValueError(
+            f"invalid slug {slug[:80]!r}: a new record's slug is lowercase latin "
+            f"letters and digits joined by '-', '_' or single dots, at most "
+            f"{NEW_SLUG_MAX} characters, with no spaces, '/' or '..' "
+            f"(for example skill-deploy-nginx)")
 
 
 def _owner(surface: str) -> bool:
@@ -1467,6 +1870,7 @@ def upsert(
     if isinstance(item.strength, bool) or not 0 <= float(item.strength) <= STRENGTH_CAP:
         # above the cap, the next reinforcement "capped" a rule down (INV-03)
         raise ValueError(f"invalid strength {item.strength!r}: 0..{STRENGTH_CAP}")
+    given_title, given_body = item.title, item.body
     item.title = scrub(item.title)
     full_body = scrub(item.body)
     content_hash = _hash(item.title, full_body)
@@ -1484,6 +1888,15 @@ def upsert(
     with tx(conn):
         row = conn.execute("SELECT * FROM memory_items WHERE slug = ?",
                            (item.slug,)).fetchone()
+        if row is not None and not (row["title"] == item.title and _matches_hash(
+                item.title, full_body, row["content_hash"])):
+            # A record stored before 0.13.1 and given again word for word (the
+            # same file imported again, its own text sent back) is the same
+            # record: a wider filter does not rewrite it or cost it its approval.
+            old_title, old_body = _scrub_0_13(given_title), _scrub_0_13(given_body)
+            if row["title"] == old_title and _matches_hash(
+                    old_title, old_body, row["content_hash"]):
+                item.title, full_body = old_title, old_body
         same_text = (row is not None and row["title"] == item.title
                      and _matches_hash(item.title, full_body, row["content_hash"]))
         if same_text:
@@ -1501,6 +1914,8 @@ def upsert(
         # from the raw body they kept what scrub removed, past approval (INV-07)
         _replace_links_inner(conn, item.slug, extract_wikilinks(full_body))
         if row is None:
+            if policy.get("new_slug"):
+                _check_new_slug(item.slug)
             conn.execute(
                 f"INSERT INTO memory_items ({', '.join(new)}) "
                 f"VALUES ({', '.join('?' * len(new))})", tuple(new.values()))
@@ -1540,6 +1955,26 @@ def upsert(
             _set_embedding(conn, stored["id"], item.title, full_body, content_hash)
     item.__dict__.update(MemoryItem.from_row(stored).__dict__)
     return item
+
+
+def unchanged(conn: sqlite3.Connection, item: MemoryItem, named: set[str]) -> bool:
+    """True when the live row already holds what ``item`` says: its text (as
+    this filter stores it, or as 0.13.0 did) and the fields ``named``. A read:
+    it takes no write lock and waits for none, which is what lets a whole
+    directory be imported again beside other sessions' writes. An archived or
+    deleted row, and a body file that needs repair, are for ``upsert`` to answer."""
+    row = conn.execute("SELECT * FROM memory_items WHERE slug = ?", (item.slug,)).fetchone()
+    if row is None or row["deleted_at"] is not None or row["lifecycle"] == "archived":
+        return False
+    for stored in (scrub, _scrub_0_13):
+        title, body = stored(item.title), stored(item.body)
+        if row["title"] == title and _matches_hash(title, body, row["content_hash"]):
+            break
+    else:
+        return False
+    if any(row[k] != _column(item, k) for k in named):
+        return False
+    return not row["body_path"] or _read_body_file(row["body_path"]) == body
 
 
 def upsert_skill(conn: sqlite3.Connection, item: MemoryItem, **kw: Any) -> MemoryItem:
@@ -2003,6 +2438,57 @@ def _escape_fts_or(tokens: Iterable[str], *, unique: bool = False) -> str:
         if len(stem) >= 2 and not (unique and part in parts):
             parts.append(part)
     return " OR ".join(parts) if parts else '""'
+
+
+def rows_holding(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    kinds: tuple[str, ...],
+    phrase: bool = False,
+) -> set[str]:
+    """Slugs of the live rows of ``kinds`` that hold the word ``text``, or with
+    ``phrase`` the name ``text`` whole, as a file name stands in a sentence
+    or among the tags: `hooks.py`, not `hooks py` and not `hooks.py.bak`.
+
+    The OR ranking cannot tell a row that holds one word of a query from a row
+    that holds all of them; a caller that must stay silent on a weak match
+    counts term by term. Stricter than search: the word itself (its stem, or
+    as written where search would find that too: the index stems
+    `restart_bots` whole), not every word that begins with it; `log` is not
+    `login`."""
+    if phrase:
+        forms = [_stem_text(text)]
+    else:
+        word = "".join(_WORD_RE.findall(text)[:1]).lower()
+        stem = _stem_word(word)
+        # search ranks by `stem*`: a form it cannot find must not pass here
+        forms = [stem, word] if word != stem and word.startswith(stem) else [stem]
+        forms = forms if len(word) >= 2 else []
+    match = " OR ".join('"' + f.replace('"', '""') + '"' for f in forms if f.strip('_"'))
+    if not match or not kinds:
+        return set()
+    clause, filters = _rank_filter(prefix="m.")
+    columns = ("m.slug, m.title, m.body, m.body_path, m.content_hash, m.tags, m.topics"
+               if phrase else "m.slug")
+    rows = conn.execute(
+        f"SELECT {columns} FROM mem_fts_stem "
+        "JOIN memory_items m ON m.id = mem_fts_stem.rowid "
+        f"WHERE mem_fts_stem MATCH ? AND {clause} "
+        f"AND m.kind IN ({','.join('?' * len(kinds))})",
+        [match, *filters, *kinds])
+    if not phrase:
+        return {row["slug"] for row in rows}
+    whole = _re.compile(r"(?<![\w.-])" + _re.escape(text.strip()) + r"(?![\w-]|\.\w)",
+                        _re.IGNORECASE)
+    found: set[str] = set()
+    for row in rows:
+        body = row["body"]
+        if row["body_path"]:        # the row holds an excerpt: the index was made of the file
+            body = verified_body_file(row["title"], row["body_path"], row["content_hash"]) or body
+        if whole.search(f"{row['title']}\n{body}\n{row['tags']}\n{row['topics']}"):
+            found.add(row["slug"])
+    return found
 
 
 def _snippet_for(body: str, query: str, *, around: int = 90) -> str:
@@ -2513,10 +2999,37 @@ FAILURE_FACTOR = 0.7
 WITNESS_TTL_SECONDS = 600
 
 
+#: The witness file is rewritten without its expired runs past this size.
+WITNESS_MAX_BYTES = 16 * 1024
+_WITNESS_ID_MAX = 128
+#: What is read of it, from the end: some ten thousand runs.
+_WITNESS_READ_MAX = 1024 * 1024
+
+
+class WitnessedRun(NamedTuple):
+    """One test run the PostToolUse hook saw succeed."""
+    id: str                 # the harness's id of the tool call, or one made up for it
+    session: str | None     # the session it ran in; None when the harness named none
+    at: int                 # when the hook saw it
+
+
+def run_key(value: Any) -> str | None:
+    """A run or session id as the witness file and ``evidence_used`` hold it:
+    the hook and the MCP server both ask here, so the two sides compare equal.
+    Anything but a non-empty string is no id; a long or unprintable one is
+    kept as its hash."""
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) > _WITNESS_ID_MAX or not value.isascii() or not value.isprintable():
+        return "sha256:" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+    return value
+
+
 def witness_path(db_path: Path | str | None = None) -> Path:
-    """The file whose mtime says the PostToolUse hook saw a test pass. Beside
-    the database, so a witness backs that database only (INV-12); no MCP tool
-    takes a path, and it holds no text a tool could reach."""
+    """The file the PostToolUse hook lists the test runs it saw pass in, one
+    JSON line each (id, session, time). Beside the database, so a witness
+    backs that database only (INV-12); no MCP tool takes a path, and it holds
+    no text a tool could reach."""
     db = Path(db_path).expanduser() if db_path else default_db_path()
     return db.with_name(db.name + ".test-witness")
 
@@ -2531,6 +3044,137 @@ def witnessed_pass(db_path: Path | str | None = None) -> bool:
     return -1 <= age <= WITNESS_TTL_SECONDS
 
 
+def _witness_lines(path: Path, now: float) -> list[WitnessedRun]:
+    """The runs in the file still inside the window, oldest first, each id once."""
+    try:
+        # a regular file only, and never a wait: opening a FIFO left at this
+        # path would hold the MCP server until someone wrote to it
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            # the newest lines are the last ones
+            fh.seek(max(0, info.st_size - _WITNESS_READ_MAX))
+            raw = fh.read(_WITNESS_READ_MAX)
+    except OSError:
+        return []
+    runs: dict[str, WitnessedRun] = {}
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rid, session, at = rec.get("id"), rec.get("session"), rec.get("at")
+        if (not isinstance(rid, str) or not rid or type(at) is not int
+                or not (session is None or (isinstance(session, str) and session))):
+            continue
+        # an id is as old as its first line here, expired or not: the event
+        # delivered again later does not make an old run a new one
+        if rid not in runs or at < runs[rid].at:
+            runs[rid] = WitnessedRun(rid, session, at)
+    return sorted((r for r in runs.values() if -1 <= now - r.at <= WITNESS_TTL_SECONDS),
+                  key=lambda r: r.at)
+
+
+#: How long a hook waits for another hook's write of the witness file.
+WITNESS_LOCK_WAIT_SECONDS = 1.0
+
+
+@contextmanager
+def _witness_lock(path: Path) -> Iterator[None]:
+    """One writer of the witness file at a time: two hooks finishing together
+    would each rewrite it without the other's run. An OS lock on a file of its
+    own, released by the kernel however the holder dies; held for one small
+    write, and waited for ``WITNESS_LOCK_WAIT_SECONDS`` at most: a hook that
+    cannot have it records nothing (OSError) rather than hold the session.
+    Readers take none."""
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b") as f:
+        deadline = time.monotonic() + WITNESS_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        yield
+
+
+def record_test_run(db_path: Path | str | None = None, *, run_id: Any = None,
+                    session_id: Any = None) -> str:
+    """The hook's side: note one test run it saw succeed. ``run_id`` is the
+    harness's id of the tool call (a run without one gets its own, so it is
+    still spent once), ``session_id`` the session it ran in. Returns the id.
+
+    Runs still inside the window are kept (the last megabyte of them);
+    expired ones go when the file is past ``WITNESS_MAX_BYTES`` or was last
+    written outside the window.
+    """
+    path = witness_path(db_path)
+    rid = run_key(run_id) or "run-" + _uuid.uuid4().hex
+    with _witness_lock(path):
+        now = time.time()
+        line = json.dumps({"id": rid, "session": run_key(session_id), "at": int(now)}) + "\n"
+        try:
+            info = path.lstat()      # a link is not followed, it is replaced
+            # ... or a file others may read (one #17 made): it now holds ids
+            rewrite = (not stat.S_ISREG(info.st_mode) or info.st_size > WITNESS_MAX_BYTES
+                       or not -1 <= now - info.st_mtime <= WITNESS_TTL_SECONDS
+                       or (os.name != "nt" and info.st_mode & 0o077 != 0))
+        except OSError:
+            rewrite = True
+        if not rewrite:
+            # not a wait either way: a file that stopped being a regular one
+            # since the stat fails here, and the hook says so in its log
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{path} is not a regular file")
+                # on a line of its own even after a write that was cut short
+                fh.write("\n" + line)
+            return rid
+        keep = _witness_lines(path, now)
+        # an id seen before keeps its first time (_witness_lines). Once its
+        # line is dropped here as expired, a late repeat of it is a new run.
+        text = "".join(json.dumps({"id": r.id, "session": r.session, "at": r.at}) + "\n"
+                       for r in keep) + ("" if any(r.id == rid for r in keep) else line)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+        try:
+            # ids of sessions and tool calls: the owner's to read
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return rid
+
+
+def witnessed_runs(db_path: Path | str | None = None) -> list[WitnessedRun]:
+    """The test runs the hook saw pass within the window, oldest first, of
+    every session: the caller picks its own. Whether one was already counted
+    is the database's to say (``reinforce``)."""
+    if not witnessed_pass(db_path):
+        return []
+    return _witness_lines(witness_path(db_path), time.time())
+
+
 def reinforce(
     conn: sqlite3.Connection,
     slug: str,
@@ -2538,6 +3182,7 @@ def reinforce(
     evidence: str = "self_report",
     visible: Callable[[dict[str, Any]], bool] | None = None,
     surface: str = "library",
+    runs: Sequence[WitnessedRun] | None = None,
 ) -> dict[str, Any] | None:
     """Record that a skill was used, and move its strength by the evidence.
 
@@ -2549,21 +3194,55 @@ def reinforce(
 
     Only a live, visible skill is reinforced, and ``visible`` (the HTTP
     caller's predicate) is asked of the row read under the write lock.
+
+    ``runs`` are the witnessed test runs that may back ``test_passed``; None
+    is a caller nobody checks (the CLI, the library), and with ``runs`` given
+    no other evidence raises strength. One run backs one confirmation, ever: the oldest still in the window, not yet
+    counted and not older than the skill's last change is spent in the transaction that moves the strength
+    (``evidence_used``), and the result names it as ``evidence_id``. With
+    none left the call is recorded as ``self_report``, and ``unbacked`` says
+    why: ``no-run``, ``spent`` or ``older-than-skill``.
     """
     if evidence not in EVIDENCE_WEIGHTS:
         raise ValueError(
             f"unknown evidence {evidence!r}; expected one of "
             f"{', '.join(sorted(EVIDENCE_WEIGHTS))}"
         )
-    now = _now()
     with tx(conn):
+        now = _now()        # under the lock: the wait for it counts against a run's window
         row = conn.execute(
-            f"SELECT {_VIEW_COLUMNS} FROM memory_items WHERE slug = ? AND deleted_at IS NULL "
+            f"SELECT {_VIEW_COLUMNS}, updated_at, content_hash FROM memory_items "
+            "WHERE slug = ? AND deleted_at IS NULL "
             "AND kind = 'skill' AND lifecycle != 'archived'",
             (slug,),
         ).fetchone()
         if not row or (visible is not None and not visible(_visibility_view(row))):
             return None
+        spent = unbacked = None
+        if runs is not None and EVIDENCE_WEIGHTS[evidence] > 0:
+            why: set[str] = set()
+            # a test run backs test_passed and nothing else
+            for run in runs if evidence == "test_passed" else ():
+                if not -1 <= now - run.at <= WITNESS_TTL_SECONDS:
+                    continue          # it left the window while this waited for the lock
+                if conn.execute("SELECT 1 FROM evidence_used WHERE evidence = ? "
+                                "AND evidence_id = ?", (evidence, run.id)).fetchone():
+                    why.add("spent")
+                elif run.at < row["updated_at"]:
+                    # it ran before the record was last changed: it tested
+                    # something else. To the second, as updated_at is kept.
+                    why.add("older-than-skill")
+                else:
+                    spent = run
+                    conn.execute(
+                        "INSERT INTO evidence_used (evidence, evidence_id, slug, "
+                        "content_hash, session_id, used_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (evidence, run.id, slug, row["content_hash"], run.session, now))
+                    break
+            if spent is None:
+                evidence = "self_report"
+                unbacked = next((w for w in ("older-than-skill", "spent") if w in why),
+                                "no-run")
         # relative arithmetic, so concurrent confirmations add up
         if evidence == "failure":
             # an agent's report does not walk the owner's rule below
@@ -2587,10 +3266,15 @@ def reinforce(
             "SELECT strength, access_count, confirmed_count, failure_count "
             "FROM memory_items WHERE id = ?", (row["id"],),
         ).fetchone()
-    return {"slug": slug, "strength": round(fresh["strength"], 3),
-            "access_count": fresh["access_count"], "evidence": evidence,
-            "confirmed_count": fresh["confirmed_count"],
-            "failure_count": fresh["failure_count"]}
+    result = {"slug": slug, "strength": round(fresh["strength"], 3),
+              "access_count": fresh["access_count"], "evidence": evidence,
+              "confirmed_count": fresh["confirmed_count"],
+              "failure_count": fresh["failure_count"]}
+    if spent is not None:
+        result["evidence_id"] = spent.id
+    if unbacked is not None:
+        result["unbacked"] = unbacked
+    return result
 
 
 def reinforce_retrieved(

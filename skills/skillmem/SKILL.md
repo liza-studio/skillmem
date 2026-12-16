@@ -1,6 +1,6 @@
 ---
 name: skillmem
-description: Procedural memory through the skillmem MCP server. Use before a non-trivial task to recall how a similar one was solved (mem_recall), after solving one that took real debugging to record the skill (mem_learn), and when a recalled skill was confirmed by a passing test or the user to reinforce it (mem_reinforce).
+description: Procedural memory through the skillmem MCP server. Use before a non-trivial task to recall how a similar one was solved (mem_recall), after solving one that took real debugging to record the skill (mem_learn), and when a test run confirmed a recalled skill to reinforce it (mem_reinforce).
 license: Apache-2.0
 ---
 
@@ -16,10 +16,12 @@ local SQLite database, and serves it through nine MCP tools.
 - **After solving one** that took more than a few steps or real debugging:
   `mem_learn` with a slug (`skill-<topic>`), trigger, steps, outcome
   (`success` / `partial` / `failure`) and lessons.
-- **When a recalled skill helped** and something outside your own judgement
-  confirmed it (a test passed, a diff was accepted, the user said so):
-  `mem_reinforce`. Your own opinion that it was useful is recorded but does
-  not raise its strength; a failure after applying a skill lowers it.
+- **When a recalled skill helped** and a test run confirmed it (the runner
+  run alone in Bash, in this session, after the skill was last edited):
+  `mem_reinforce` with `test_passed`, once per run and for one skill. Your
+  own opinion that it was useful, and your word that a diff was accepted or
+  that the user agreed, are recorded but do not raise its strength; a
+  failure after applying a skill lowers it.
 
 ## Tools
 

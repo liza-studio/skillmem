@@ -16,6 +16,15 @@ def _no_leaked_db(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SKILLMEM_DB", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _stop_recap_by_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through 0.13.0 Stop's recap called the model. The suite's recap tests
+    were written for that and go on testing it, as SKILLMEM_RECAP_STOP_MODEL=1
+    still provides. A test of the default (a mechanical note on Stop) deletes
+    the variable."""
+    monkeypatch.setenv("SKILLMEM_RECAP_STOP_MODEL", "1")
+
+
 @pytest.fixture
 def memhome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolate SKILLMEM_HOME under tmp so tests never touch the real DB."""

@@ -494,7 +494,7 @@ def test_the_recap_that_wins_the_file_wins_the_record():
 
         say(25)
         patch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
-        patch.setattr(H.subprocess, "run", lambda *a, input=b"", **kw: SimpleNamespace(
+        patch.setattr(H, "_run_child", lambda *a, input=b"", **kw: SimpleNamespace(
             stdout=f"## DONE\n- built from {len(input)} bytes\n{'x' * 120}".encode(),
             returncode=0, stderr=b""))
         payload = {"session_id": "abcdef12-3456-7890", "transcript_path": str(transcript)}
@@ -649,7 +649,7 @@ def test_recap_session_lock_closes_debounce_window():
         def no_process(*args, **kwargs):
             invoked.append(True)
             raise AssertionError("a competing recap must not launch a process")
-        patch.setattr(H.subprocess, "run", no_process)
+        patch.setattr(H, "_run_child", no_process)
         H.run_recap(data)
         assert not invoked and H._try_lock(lock) is None, "INV-05: concurrent same-session recap escaped lock"
         held.close()

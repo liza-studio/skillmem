@@ -237,7 +237,7 @@ def test_session_recap_writes_note(db: Path, tmp_path: Path,
     from skillmem import hooks as H
     monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
     fake_summary = "## ЧТО РЕШИЛИ\nПеренесли skillmem на Windows.\n" + "x" * 120
-    monkeypatch.setattr(H.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+    monkeypatch.setattr(H, "_run_child", lambda *a, **kw: SimpleNamespace(
         stdout=fake_summary.encode("utf-8"), returncode=0, stderr=b""))
 
     out = _hook(db, "session-recap", {
@@ -275,7 +275,7 @@ def test_session_recap_debounces_and_rewrites_one_note(
             stdout=(f"## DONE\nпрогон номер {len(calls)}\n" + "x" * 120).encode(),
             returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", fake_run)
+    monkeypatch.setattr(H, "_run_child", fake_run)
     payload = {"session_id": "abcd1234-ffff-0000-1111-222233334444",
                "transcript_path": str(transcript)}
 
@@ -322,7 +322,7 @@ def test_session_recap_rejects_failed_run_and_still_debounces(
         return SimpleNamespace(stdout=b"Error: usage limit reached. " * 20,
                                returncode=1, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", fake_run)
+    monkeypatch.setattr(H, "_run_child", fake_run)
     _hook(db, "session-recap", payload)
     assert list((proj / "memory").glob("session-*.md")) == []
     _hook(db, "session-recap", payload)
@@ -344,7 +344,7 @@ def test_session_recap_session_end_ignores_debounce(
             stdout=(f"## DONE\nпрогон {len(calls)}\n" + "x" * 120).encode(),
             returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", fake_run)
+    monkeypatch.setattr(H, "_run_child", fake_run)
     _hook(db, "session-recap", payload)
     _hook(db, "session-recap", {**payload, "hook_event_name": "SessionEnd"})
     assert len(calls) == 2
@@ -361,7 +361,7 @@ def test_session_recap_skips_when_all_slots_busy(
     monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
     monkeypatch.setattr(H, "_acquire_recap_slot", lambda: None)
     called = []
-    monkeypatch.setattr(H.subprocess, "run",
+    monkeypatch.setattr(H, "_run_child",
                         lambda *a, **kw: called.append(1))
     _hook(db, "session-recap", payload)
     assert called == [] and list((proj / "memory").glob("session-*.md")) == []
@@ -389,7 +389,7 @@ def _fake_claude(monkeypatch, *, stdout=b"", rc=0, stderr=b"", raises=None):
             raise raises
         return SimpleNamespace(stdout=stdout, returncode=rc, stderr=stderr)
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     return calls
 
 
@@ -410,18 +410,20 @@ def test_session_recap_never_overwrites_a_fresher_note(
     assert "FINAL" in note.read_text(encoding="utf-8")
 
 
-def test_session_end_recap_runs_even_with_no_free_slot(
+def test_session_end_recap_keeps_to_the_slot_limit_too(
     db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    """Dropping the final recap on a busy slot loses the closing turns for good."""
+    """Through 0.13.0 the final recap ran without a slot, so as not to lose the
+    closing turns; many sessions closed at once then each started a model.
+    It waits for a slot while there is time, and does not call without one."""
     proj, payload = _recap_fixture(tmp_path)
     from skillmem import hooks as H
     monkeypatch.setattr(H, "_acquire_recap_slot", lambda: None)
+    monkeypatch.setattr(H, "RECAP_FINAL_MIN_CALL", 10_000)      # no time to wait in
     calls = _fake_claude(monkeypatch, stdout=b"## DONE\n" + b"x" * 120, rc=0)
     _hook(db, "session-recap", payload)                      # Stop: skipped
-    assert calls == []
     _hook(db, "session-recap", {**payload, "hook_event_name": "SessionEnd"})
-    assert len(calls) == 1
+    assert calls == []
 
 
 def test_fallback_drops_hygiene_but_never_safety(
@@ -504,7 +506,7 @@ def test_session_recap_optout_reaches_the_child(db: Path, tmp_path: Path,
         seen.update(kw)
         return SimpleNamespace(stdout=b"x" * 200, returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", fake_run)
+    monkeypatch.setattr(H, "_run_child", fake_run)
     _hook(db, "session-recap", {
         "session_id": "abcd1234-ffff-0000-1111-222233334444",
         "transcript_path": str(transcript),
@@ -550,7 +552,7 @@ def test_manual_recap_gets_the_full_budget(
         seen.append(kw.get("timeout", 0))
         return SimpleNamespace(stdout=b"## DONE\n" + b"x" * 120, returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", run)
+    monkeypatch.setattr(H, "_run_child", run)
     H.run_recap({**payload, "hook_event_name": "Manual", "force": True})
     assert seen and seen[0] > H.RECAP_TIMEOUT_FINAL
 
@@ -621,7 +623,7 @@ def test_session_end_recap_proceeds_over_a_held_session_lock(
         calls.append(1)
         return SimpleNamespace(stdout=("## DONE\n" + "x" * 150).encode(), returncode=0, stderr=b"")
 
-    monkeypatch.setattr(H.subprocess, "run", fake_run)
+    monkeypatch.setattr(H, "_run_child", fake_run)
     path = H._recap_stamp(payload["session_id"]).with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     held = H._try_lock(path)                                             # a Stop recap in flight
@@ -641,7 +643,7 @@ def test_final_recap_over_a_held_lock_leaves_it_alone(
     from skillmem import hooks as H
     monkeypatch.setattr(H.shutil, "which", lambda *_: "/fake/claude")
     monkeypatch.setattr(H.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(H.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+    monkeypatch.setattr(H, "_run_child", lambda *a, **kw: SimpleNamespace(
         stdout=("## DONE\n" + "x" * 150).encode(), returncode=0, stderr=b""))
     path = H._recap_stamp(payload["session_id"]).with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)

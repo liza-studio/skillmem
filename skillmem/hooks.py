@@ -23,10 +23,14 @@ import functools
 from fnmatch import fnmatchcase
 import io
 import json
+import math
+import itertools
 import os
 import re
+import shlex
 import signal
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -51,6 +55,16 @@ _STOPWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# session-recap sets this for its `claude -p` child, whose hooks inherit it.
+# Not SKILLMEM_NO_RECAP: that one is also the owner's switch for the recap.
+RECAP_CHILD_ENV = "SKILLMEM_RECAP_CHILD"
+# Seconds Claude Code gives session-recap per event before it kills the hook:
+# the timeouts in hooks/hooks.json and `init --claude-code` (SessionEnd's is
+# the most Claude Code allows). The hook's own watchdog fires this much
+# earlier, so a recap that ran out of time still leaves its line in the log.
+RECAP_HOOK_LIMIT = {"Stop": 95, "SessionEnd": 60}
+RECAP_WATCHDOG_MARGIN = 5
+
 HOOK_LOG_MAX_BYTES = 2_000_000
 HOOK_LOG_KEEP_LINES = 2000
 HOOK_INPUT_MAX_BYTES = 1_000_000
@@ -70,30 +84,182 @@ class HookCommand(click.Command):
         # state. An optional hook should do nothing in that environment.
         if os.name != "nt" and not os.environ.get("HOME"):
             return None
-        watchdog = threading.Timer(
-            50 if self.name == "session-recap" else 5, os._exit, args=(0,))
-        watchdog.daemon = True
-        watchdog.start()
+        # The recap's summariser is a `claude -p` session too. It is asked to
+        # run no hooks; a CLI that runs them anyway gets memory hooks that do
+        # nothing: no search, no database, no stdin, no line in the hook log.
+        if os.environ.get(RECAP_CHILD_ENV) == "1":
+            return None
+        event = _event_begin(self.name or "")
+        # the recap learns its event from stdin: until then, the limit that is
+        # safe for either
+        event["limit"] = (min(RECAP_HOOK_LIMIT.values()) - RECAP_WATCHDOG_MARGIN
+                          if self.name == "session-recap" else 5)
+        dying = threading.Lock()
+        moving = threading.Lock()   # the limit is read and moved under it
+
+        def die(*from_signal: Any) -> None:
+            # A timer or an alarm set for a limit that has since been moved
+            # out (`rearm`) and could no longer be cancelled is not the limit.
+            # The alarm interrupts the main thread, which may be the one
+            # moving the limit: it does not wait for the lock.
+            if not moving.acquire(blocking=not from_signal):
+                return
+            try:
+                limit = event["limit"]
+                if time.monotonic() - event["started"] < limit - 0.5:
+                    return
+                event["expired"] = True     # decided: the limit stays where it is
+            finally:
+                moving.release()
+            _watchdog_exit(event, limit, dying, bool(from_signal))
+
+        def arm(seconds: float) -> threading.Timer:
+            timer = threading.Timer(seconds, die)
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                pass    # no thread to be had: the hook still runs, the alarm still guards it
+            return timer
+
+        watchdog = arm(event["limit"])
         # A regex can hold the GIL, preventing even the watchdog thread from
         # running. POSIX timers interrupt that case as well.
         alarm = (hasattr(signal, "setitimer")
                  and threading.current_thread() is threading.main_thread())
         if alarm:
-            previous_handler = signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+            previous_handler = signal.signal(signal.SIGALRM, die)
             previous_timer = signal.setitimer(signal.ITIMER_REAL, watchdog.interval)
+
+        def rearm(limit: int) -> None:
+            """Another limit, counted from the start of the invocation."""
+            nonlocal watchdog
+            with moving:
+                if limit == event["limit"] or event.get("expired"):
+                    return
+                left = max(0.05, limit - (time.monotonic() - event["started"]))
+                watchdog.cancel()
+                event["limit"] = limit
+                watchdog = arm(left)
+                if alarm:
+                    signal.setitimer(signal.ITIMER_REAL, left)
+
+        event["rearm"] = rearm
         try:
             _utf8_stdio()   # every hook and `inject`: the hook group's callback missed inject
             with redirect_stdout(io.StringIO()) as output:
                 result = super().invoke(ctx)
             click.echo(output.getvalue(), nl=False)
+            if not event["status"]:   # the hook did not say: it showed something, or not
+                event["status"] = STATUS_OK if output.getvalue().strip() else STATUS_EMPTY
+            _event_end(event)
             return result
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as exc:
+            # the type only: a message can quote the input (INV-10)
+            _event_end(event, STATUS_FAILED, "terminated (SIGTERM)"
+                       if isinstance(exc, _Terminated) else f"error {type(exc).__name__}")
             return None
         finally:
+            _event_forget(event)
             watchdog.cancel()
             if alarm:
                 signal.setitimer(signal.ITIMER_REAL, *previous_timer)
                 signal.signal(signal.SIGALRM, previous_handler)
+
+
+def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
+                   from_signal: bool) -> None:
+    """Report the kill, then exit. The timer and the alarm fire together: the
+    first one reports, and the other must not cut its line short."""
+    _kill_children()    # the recap's `claude -p` does not outlive the hook
+    if not dying.acquire(blocking=False):
+        if from_signal:
+            # The alarm must exit whatever the timer thread is doing: this is
+            # the main thread, and if it went back to a regex that holds the
+            # GIL the timer thread would never get to its own exit. Sleeping
+            # lets it finish the line first.
+            time.sleep(0.6)
+            os._exit(0)
+        return          # the alarm's handler is exiting
+    # The log is a file too, and a stuck file is what this guards against:
+    # the exit does not wait for it longer than this.
+    try:
+        writer = threading.Thread(
+            target=_event_end, daemon=True,
+            args=(event, STATUS_FAILED, f"watchdog after {limit}s"))
+        writer.start()
+        writer.join(0.5)
+    finally:
+        os._exit(0)     # whatever became of the line
+
+
+# The recap's `claude -p`, while it runs. It leads its own process group, so
+# it and whatever it started can be killed together: on its timeout, by the
+# watchdog, and when the hook itself is told to stop (SIGTERM).
+_children: set[Any] = set()
+
+
+def _kill_group(proc: Any) -> None:
+    try:
+        if os.name == "nt":
+            proc.kill()         # no process groups there: the child alone
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)   # not yet reaped: the id is still its own
+    except OSError:
+        pass
+
+
+def _kill_children() -> None:
+    for proc in list(_children):
+        _kill_group(proc)
+
+
+class _Terminated(SystemExit):
+    """SIGTERM while the recap's child ran."""
+
+
+def _run_child(argv: list[str], *, input: bytes, timeout: float,
+               env: dict[str, str]) -> Any:
+    """``subprocess.run`` for the recap's child, in a process group of its
+    own. On the timeout, on SIGTERM and on anything else that ends the wait
+    the whole group is killed before the error goes on."""
+    # The handler is in place before the child exists. A signal that comes
+    # while the child is being started only leaves a mark: raising there
+    # would lose the one reference the group can be killed by.
+    proc: Any = None
+    stopped = False
+
+    def stop(*_: Any) -> None:
+        nonlocal stopped
+        stopped = True
+        if proc is not None:
+            raise _Terminated(143)
+
+    handled = (hasattr(signal, "SIGTERM")
+               and threading.current_thread() is threading.main_thread())
+    if handled:
+        previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                start_new_session=os.name != "nt")
+        _children.add(proc)
+        if stopped:
+            raise _Terminated(143)
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        if proc is not None:
+            _kill_group(proc)
+            try:
+                proc.communicate(timeout=5)     # reaped, its pipes closed
+            except Exception:
+                pass
+        raise
+    finally:
+        _children.discard(proc)
+        if handled:
+            signal.signal(signal.SIGTERM, previous)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 class HookGroup(click.Group):
@@ -117,9 +283,64 @@ def _read_input() -> dict[str, Any]:
             return {}
         raw = raw.decode("utf-8")
         data = json.loads(raw) if raw.strip() else {}
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    _event_input(data)
+    return data
+
+
+def resumed(data: dict[str, Any]) -> bool:
+    """SessionStart's `source` is "resume": the session's transcript already
+    holds what its first start was given, and saying it again only spends
+    context. Every other value (startup, clear, compact, fork, one this
+    version does not know) and no value at all are a start."""
+    return data.get("source") == "resume"
+
+
+def read_input_if_any(wait: float = 0.5) -> dict[str, Any]:
+    """The hook input for a command that is also run by hand (`inject`):
+    nothing at a terminal, and nothing when no input arrives in ``wait``
+    seconds (a caller that left stdin open and silent must not hang it)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        try:
+            fd = sys.stdin.fileno()
+        except (OSError, ValueError):       # not a real file: all of it is there
+            return _read_input()
+    except Exception:
+        return {}
+    chunks: list[bytes] = []
+    done = threading.Event()
+
+    def read() -> None:
+        # os.read, not the buffered reader: a thread left inside that one
+        # holds its lock at interpreter exit
+        try:
+            while sum(map(len, chunks)) <= HOOK_INPUT_MAX_BYTES:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    done.set()
+                    return
+                chunks.append(chunk)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+    except RuntimeError:
+        return {}
+    if not done.wait(wait):
+        return {}
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception:
+        return {}
+    data = data if isinstance(data, dict) else {}
+    _event_input(data)
+    return data
 
 
 def _emit(event: str, context: str) -> None:
@@ -149,20 +370,126 @@ def _hook_log_path() -> Path:
     return Path(override).expanduser() if override else _state_dir() / "hooks.log"
 
 
-def _log_line(*fields: Any) -> None:
-    """TSV hit-rate log with rotation (>2MB → keep the last 2000 lines)."""
+def _append_log(line: str) -> None:
+    """One line to the hook log, with rotation (>2MB → keep the last 2000 lines)."""
+    lock = None
     try:
         path = _hook_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > HOOK_LOG_MAX_BYTES:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Rotation reads the file and replaces it: a line another hook appended
+        # in between was lost. Appends and the rotation take one lock, for a
+        # moment; a hook that cannot get it appends anyway and leaves the
+        # rotation to the next one.
+        for _ in range(10):
+            lock = _try_lock(path.with_name(path.name + ".lock"))
+            if lock is not None:
+                break
+            time.sleep(0.005)
+        if (lock is not None and path.exists()
+                and path.stat().st_size > HOOK_LOG_MAX_BYTES):
+            # "\n" only: splitlines() also cuts at U+2028, which JSON leaves as it is
+            lines = [ln for ln in path.read_text(
+                encoding="utf-8", errors="replace").split("\n") if ln]
             from .export import _publish   # hooks-status reads it: renamed, not rewritten (INV-16)
             _publish(path, ("\n".join(lines[-HOOK_LOG_KEEP_LINES:]) + "\n").encode("utf-8"))
-        stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         with path.open("a", encoding="utf-8") as fh:
-            fh.write("\t".join(str(f) for f in (stamp, *fields)) + "\n")
+            fh.write(line + "\n")
     except Exception:
         pass  # logging must never crash the hook
+    finally:
+        try:
+            _release(lock)
+        except Exception:
+            pass
+
+
+# The hook log holds one line per invocation, written when it ends: a JSON
+# object with the invocation's id, the hook, the Claude Code event it ran for,
+# a status and a reason. `hooks-status` counts by the status. Before 0.14 the
+# log was TSV with no status, several lines for one run and none for others.
+STATUS_OK = "ok"            # did its work: showed, wrote or recorded something
+STATUS_EMPTY = "empty"      # did its work and had nothing to show
+STATUS_SKIP = "skip"        # decided not to run; the reason says why
+STATUS_FAILED = "failed"    # an error, a timeout, a refused write, the watchdog
+_REASON_MAX = 200
+
+# The invocation in flight. A hook is one process and one invocation.
+_event: dict[str, Any] | None = None
+
+
+_event_seq = itertools.count()
+
+
+def _event_begin(hook: str) -> dict[str, Any]:
+    global _event
+    try:
+        ident = os.urandom(6).hex()
+    except Exception:       # this runs before the hook's fail-open boundary
+        # the count: Windows' clock stands still for ~15 ms, two ids were one
+        ident = f"{os.getpid():x}-{time.monotonic_ns():x}-{next(_event_seq):x}"
+    _event = {"id": ident, "hook": hook, "event": "", "session": "",
+              "status": "", "reason": "", "detail": {}, "notes": [],
+              "started": time.monotonic(), "once": threading.Lock()}
+    return _event
+
+
+def _event_input(data: dict[str, Any]) -> None:
+    """Which session and which Claude Code event (Stop, SessionEnd, …) this is."""
+    if _event is not None:
+        _event["event"] = str(data.get("hook_event_name") or "")[:32]
+        _event["session"] = str(data.get("session_id") or "")[:8]
+
+
+def _outcome(status: str, reason: str = "", **detail: Any) -> None:
+    """How this invocation ended. The last call wins; the boundary writes it."""
+    if _event is not None:
+        _event.update(status=status, reason=reason)
+        _event["detail"].update(detail)
+
+
+def _note(text: str) -> None:
+    """Something worth knowing about a run that is not how it ended."""
+    if _event is not None:
+        _event["notes"].append(text)
+
+
+def _event_forget(event: dict[str, Any]) -> None:
+    """The boundary that began the invocation ends it. Not `_event_end`: the
+    watchdog writes the line while the hook is still running, and a hook that
+    then looked like no invocation at all would start a second one."""
+    global _event
+    if _event is event:
+        _event = None
+
+
+def _event_end(event: dict[str, Any], status: str | None = None,
+               reason: str | None = None) -> None:
+    """Write the invocation's one line. Whoever comes second writes nothing:
+    the watchdog and a normal return can both get here."""
+    if not event["once"].acquire(blocking=False):
+        return
+    # Locals: the watchdog writes while the hook still runs, and the hook's
+    # own `_outcome` must not turn the kill into an `ok`.
+    if status is None:
+        status, reason = event["status"] or STATUS_EMPTY, event["reason"]
+    try:
+        record = {
+            "v": 1,
+            "ts": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "id": event["id"], "hook": event["hook"], "event": event["event"],
+            "session": event["session"],
+            "status": status,
+            "reason": str(reason or "")[:_REASON_MAX],
+            "ms": int((time.monotonic() - event["started"]) * 1000),
+        }
+        for key, value in dict(event["detail"]).items():   # the hook may still be writing it
+            record.setdefault(key, value)
+        if event["notes"]:
+            record["notes"] = [str(n)[:_REASON_MAX] for n in event["notes"]]
+        line = json.dumps(record, ensure_ascii=False, default=str)
+    except Exception:
+        return
+    _append_log(line)
 
 
 def _safe_session(session_id: str) -> str:
@@ -187,17 +514,18 @@ def _prune_dedup_files(days: int = 7) -> None:
     """Sessions end without notice, so their ledgers pile up — one machine had
     1905 of them. Called once per session, from SessionStart."""
     cutoff = time.time() - days * 86_400
-    try:
-        for f in (_state_dir() / "injected").iterdir():
-            if f.suffix not in (".txt", ".jsonl"):
-                continue
-            try:
-                if f.stat().st_mtime < cutoff:
-                    f.unlink()
-            except OSError:
-                pass
-    except OSError:
-        pass
+    for name in ("injected", "shown"):
+        try:
+            for f in (_state_dir() / name).iterdir():
+                if f.suffix not in (".txt", ".jsonl"):
+                    continue
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
 
 def _read_seen(session_id: str) -> set[str]:
@@ -215,6 +543,48 @@ def _append_seen(session_id: str, slugs: list[str]) -> None:
         with _dedup_file(session_id).open("a", encoding="utf-8") as fh:
             for s in slugs:
                 fh.write(json.dumps(s) + "\n")
+    except Exception:
+        pass
+
+
+def _shown_file(session_id: str) -> Path:
+    """Every record recall has shown this session, one line per showing. The
+    seen ledger starts over with each prompt; this one lasts as long as the
+    session id does, so it is also what a resumed session continues from."""
+    d = _state_dir() / "shown"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d / f"{_safe_session(session_id)}.jsonl"
+
+
+def _shown_counts(session_id: str) -> dict[str, int]:
+    """slug -> times shown this session. No session id, no state dir or an
+    unreadable file: no counts, and nothing is held back."""
+    counts: dict[str, int] = {}
+    if _safe_session(session_id) == "unknown":
+        return counts
+    try:
+        lines = _shown_file(session_id).read_text(encoding="utf-8").split("\n")
+    except Exception:
+        return counts
+    for line in lines:
+        try:
+            slug = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(slug, str):
+            counts[slug] = counts.get(slug, 0) + 1
+    return counts
+
+
+def _append_shown(session_id: str, slugs: list[str]) -> None:
+    if not slugs or _safe_session(session_id) == "unknown":
+        return
+    try:
+        with _shown_file(session_id).open("a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(s) + "\n" for s in slugs))
     except Exception:
         pass
 
@@ -472,6 +842,17 @@ def plan_budget(
     return [(h, k) for h, k, _r in best if k]
 
 
+def _recall_outcome(context: str, errors: list[str], **detail: Any) -> None:
+    """Nothing to show because nothing matched is `empty`; nothing to show
+    because the search itself failed is a hook that stopped working."""
+    if errors:
+        detail["search_errors"] = len(errors)
+    if errors and not context.strip():
+        _outcome(STATUS_FAILED, f"error search {errors[0]}", **detail)
+    else:
+        _outcome(STATUS_OK if context.strip() else STATUS_EMPTY, **detail)
+
+
 def _recall_sections(
     conn,
     query: str,
@@ -485,6 +866,8 @@ def _recall_sections(
     min_strength: float = 0.0,
     budget: int | None = None,
     emitted_slugs: list[str] | None = None,
+    errors: list[str] | None = None,
+    only: set[str] | None = None,
 ) -> str:
     """Shared composer for auto-recall / tool-recall: feedback + skills sections.
 
@@ -492,15 +875,20 @@ def _recall_sections(
     one framed as data (INV-07). ``budget`` is enforced here, section by
     section, never by slicing the finished text (which could cut the frame's
     closing marker), and ``emitted_slugs`` lists only what was emitted.
+    ``only`` names the records the caller found relevant: no other is shown.
     """
     # Each side of the trust boundary is retrieved with its own limit, and the
     # approval test, what the session already saw and min_strength are asked
     # inside the ranking (storage._keep_visible), before the limit is taken.
+    def _wanted(meta: dict[str, Any]) -> bool:
+        slug = meta.get("slug")
+        return slug not in seen and (only is None or slug in only)
+
     def _approved(meta: dict[str, Any]) -> bool:
-        return meta.get("trusted_at") is not None and meta.get("slug") not in seen
+        return meta.get("trusted_at") is not None and _wanted(meta)
 
     def _unapproved(meta: dict[str, Any]) -> bool:
-        return meta.get("trusted_at") is None and meta.get("slug") not in seen
+        return meta.get("trusted_at") is None and _wanted(meta)
 
     def _strong(meta: dict[str, Any]) -> bool:
         return (meta.get("strength") or 0.0) >= min_strength
@@ -510,7 +898,9 @@ def _recall_sections(
         # silence the approved ones
         try:
             return fetch()
-        except Exception:
+        except Exception as exc:
+            if errors is not None:      # the log tells a broken search from no match
+                errors.append(type(exc).__name__)
             return []
 
     def _read_all() -> tuple[list[dict[str, Any]], ...]:
@@ -641,7 +1031,11 @@ def _read_pending(session_id: str) -> dict[str, Any]:
 
 def _write_pending(session_id: str, data: dict[str, Any]) -> None:
     try:
-        _pending_file(session_id).write_text(json.dumps(data), encoding="utf-8")
+        # renamed into place: two hooks of one session read and write it, and
+        # one that read it half written took it for empty (nothing offered,
+        # nothing pending, the turn's start forgotten)
+        from .export import _publish
+        _publish(_pending_file(session_id), json.dumps(data).encode("utf-8"))
     except Exception:
         pass
 
@@ -684,10 +1078,12 @@ def pending_rules(ctx: click.Context) -> None:
     # offered every rule any session had touched since — a wall of old text.
     since = ledger.get("turn_at") or _session_started(transcript)
     if not isinstance(since, (int, float)):
+        _outcome(STATUS_SKIP, "skip:no-turn")
         return
     try:
         conn = _connect(ctx)
-    except Exception:
+    except Exception as exc:
+        _outcome(STATUS_FAILED, f"error {type(exc).__name__}")
         return
     # Claude Code's auto-memory writes .md files; without this they reached the
     # database only on a manual `skillmem migrate`.
@@ -706,6 +1102,14 @@ def pending_rules(ctx: click.Context) -> None:
         conn.commit()
 
     offered = {tuple(x) for x in ledger.get("offered", [])}
+    # Offered and not answered: the owner has not spoken since (their message
+    # takes `pending` away) — a turn a task notification started, or a second
+    # Stop in one turn. The offer stands, and is shown again, from the database,
+    # with anything new: what "approve" covers is what this Stop displayed.
+    # By slug: a rule edited and put back meanwhile is still the one on offer.
+    held = ledger.get("pending")
+    held = {x[0] for x in held if isinstance(x, list) and x and isinstance(x[0], str)
+            } if isinstance(held, list) else set()
     rows = conn.execute(
         "SELECT slug, content_hash FROM memory_items WHERE trusted_at IS NULL "
         "AND deleted_at IS NULL AND lifecycle != 'archived' "
@@ -715,8 +1119,8 @@ def pending_rules(ctx: click.Context) -> None:
     blocks: list[str] = []
     too_long: list[str] = []
     for slug, content_hash in rows:
-        if (slug, content_hash) in offered:      # each text is offered once
-            continue
+        if (slug, content_hash) in offered and slug not in held:
+            continue                             # each text is offered once
         offered.add((slug, content_hash))
         item = S.get(conn, slug)
         body = S.load_body(item) if item else ""
@@ -730,7 +1134,9 @@ def pending_rules(ctx: click.Context) -> None:
     ledger.update(offered=sorted(offered), pending=pending)
     _write_pending(session_id, ledger)
     if not blocks and not too_long:
+        _outcome(STATUS_EMPTY)
         return
+    _outcome(STATUS_OK, "offered", n=len(blocks), deferred=len(too_long))
     # A question, in both languages, with the answer spelled out: a person who
     # never read the docs must know what to type. Not "yes"/"да": people say
     # that to the agent's own questions, and the hook would swallow the reply.
@@ -787,6 +1193,28 @@ def _owner_approval(ctx: click.Context, session_id: str, prompt: str) -> bool:
 # UserPromptSubmit: auto-recall
 # --------------------------------------------------------------------------- #
 
+# Claude Code submits its own plumbing through UserPromptSubmit, with nothing in
+# the payload to tell it from a person (seen on 2.1.318): a finished background
+# command and a subagent's report each arrive as one of these blocks. The CLI
+# escapes `<` in what the command or the subagent said, so the closing tag
+# inside a block is never theirs.
+_TASK_NOTE_OPEN, _TASK_NOTE_CLOSE = "<task-notification>", "</task-notification>"
+
+def _service_message(prompt: str) -> bool:
+    """Is this prompt Claude Code's own, not the owner's?
+
+    Only a message that is nothing but task notifications. The owner's words
+    around a pasted report make it the owner's prompt. (The recap's own prompt
+    never gets here: no memory hook runs in the recap's child.)
+    """
+    text = prompt.strip().replace("\r\n", "\n")
+    if not text.startswith(_TASK_NOTE_OPEN):
+        return False
+    *blocks, tail = text.split(_TASK_NOTE_CLOSE)
+    return not tail and all(b.lstrip().startswith(_TASK_NOTE_OPEN)
+                            and b.count(_TASK_NOTE_OPEN) == 1 for b in blocks)
+
+
 @hook_group.command("auto-recall")
 @click.pass_context
 def auto_recall(ctx: click.Context) -> None:
@@ -795,6 +1223,12 @@ def auto_recall(ctx: click.Context) -> None:
     prompt = str(data.get("prompt") or "")
     session_id = str(data.get("session_id") or "unknown")
 
+    # Not the owner speaking: no search, and the turn's state stays as it is —
+    # the dedup ledger, the offer pending-rules made, where the turn began.
+    if _service_message(prompt):
+        _outcome(STATUS_SKIP, "skip:service-message")
+        return
+
     # A new user-prompt cycle starts → reset the dedup ledger.
     try:
         _dedup_file(session_id).write_text("", encoding="utf-8")
@@ -802,8 +1236,10 @@ def auto_recall(ctx: click.Context) -> None:
         pass
 
     if _owner_approval(ctx, session_id, prompt):
+        _outcome(STATUS_OK, "approval")
         return
     if len(prompt) < 10:
+        _outcome(STATUS_SKIP, "skip:short-prompt")
         return
     prompt = prompt[:2000]    # the head says what it is about; a pasted log outlived the timeout
     query = _clean_query(prompt)
@@ -812,8 +1248,9 @@ def auto_recall(ctx: click.Context) -> None:
 
     conn = _connect(ctx)
     slugs: list[str] = []
+    errors: list[str] = []
     context = _recall_sections(
-        conn, query, seen=set(),
+        conn, query, seen=set(), errors=errors,
         skills_limit=2, fb_limit=3, body_chars=400,
         fb_header="### Relevant feedback:",
         skills_header="### Relevant skills (how this was done before):",
@@ -821,8 +1258,9 @@ def auto_recall(ctx: click.Context) -> None:
         emitted_slugs=slugs,
     )
     _append_seen(session_id, slugs)
-    _log_line("auto-recall", session_id[:8], len(prompt), len(slugs),
-              ",".join(slugs), len(context))
+    _append_shown(session_id, slugs)
+    _recall_outcome(context, errors, prompt_chars=len(prompt), n=len(slugs),
+                    slugs=list(slugs), chars=len(context))
     if not context.strip():
         return
     _emit("UserPromptSubmit", f"📚 Auto-recall from memory (apply if relevant):\n\n{context}")
@@ -832,51 +1270,484 @@ def auto_recall(ctx: click.Context) -> None:
 # PreToolUse: tool-recall
 # --------------------------------------------------------------------------- #
 
+# What a tool call is about, as search terms. The whole command used to be the
+# query: every directory of a path, every flag and every `cd` became a term,
+# any one of them was a match (the search is an OR), so nearly every call was
+# given something. Now a call is searched by the words that say what it does
+# and the names of the files it touches, and a record is shown only when
+# enough of that is in it.
+TOOL_RECALL_MAX_TERMS = 12
+TOOL_RECALL_MAX_FILES = 4
+# A record is shown when it holds a file name of the call whole (`hooks.py`),
+# or this share of the words of one of its commands (`a && b` is two),
+# SKILLMEM_TOOL_RECALL_MIN_MATCH, and never fewer than two of them: a command
+# that is one word recalls nothing. 0 = any one word is enough. A first,
+# cautious value: not fitted to labelled calls yet.
+TOOL_RECALL_MIN_MATCH = 0.6
+# How often one record may be shown in a session by recall of either kind
+# before tool-recall stops offering it, SKILLMEM_TOOL_RECALL_SESSION_LIMIT.
+TOOL_RECALL_SESSION_LIMIT = 2
+
+# Words of a shell line that say nothing about the task: the shell's own, the
+# tools that only move around or print, interpreters, and the pieces of
+# addresses.
+_TOOL_NOISE = frozenset("""
+    cd ls ll cat echo printf head tail less more grep egrep fgrep rg find sed awk
+    xargs wc sort uniq cut tee true false test then else elif done for while
+    until case esac function export set unset source alias sudo env time
+    timeout nohup nice exec eval command builtin watch bash zsh fish python
+    python3 node mkdir rmdir pushd popd touch pwd which whereis type sleep wait
+    read local return exit run null dev tmp usr bin etc var home opt root www
+    http https localhost stdin stdout stderr and not the with from into all
+""".split())
+# they run the command that follows them
+_SHELL_PREFIX = frozenset({"sudo", "env", "time", "timeout", "nohup", "nice", "xargs",
+                           "exec", "command", "builtin", "watch", "then", "do",
+                           "else", "elif", "if", "while", "until"})
+# a quoted argument of these is a command line itself: after `-c` for a
+# shell, anywhere but after an option for the others
+_RUNS_A_STRING = frozenset({"bash", "sh", "zsh", "su"})
+_RUNS_ANY_STRING = frozenset({"ssh", "eval"})
+# files known by a name without a dot
+_BARE_FILE_NAMES = frozenset({"dockerfile", "makefile", "jenkinsfile", "procfile", "gemfile",
+                              "rakefile", "vagrantfile", "caddyfile", "brewfile", "justfile"})
+_DOTFILE = re.compile(r"\.[A-Za-z][\w.-]*")
+# noise as a command, a word as an argument: `npm test`, `kubectl set image`
+_NOISE_AS_COMMAND_ONLY = frozenset({"test", "set", "find", "watch", "type", "time", "read",
+                                    "wait", "source", "sort", "cut", "head", "tail",
+                                    "run", "exec", "env", "export"})
+# their arguments are directories
+_TAKES_DIRS = frozenset({"cd", "pushd", "mkdir", "rmdir", "ls"})
+# their arguments are text and patterns; a file among them is still a file
+_TAKES_TEXT = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk"})
+_SHELL_PUNCT = ";|&()<>\n"
+_FILE_NAME = re.compile(r"(.*[^\W\d_].*)\.([A-Za-z][A-Za-z0-9]{0,9})")
+_FILE_OPERATION = {"Edit": ("edit",), "Write": ("write",), "NotebookEdit": ("notebook", "edit")}
+
+
+def _env_share(name: str, default: float) -> float:
+    try:
+        value = float(os.environ[name])
+    except (KeyError, ValueError, TypeError):
+        return default
+    return value if 0.0 <= value <= 1.0 else default      # nan fails both
+
+
+class _Terms:
+    """The terms of one tool call. A record is matched on words, command by
+    command (``groups``; ``core`` is all of them, once), and on ``files``,
+    names that must stand whole in it: `hooks.py`, `api.example.org`,
+    `Dockerfile`, `.env`. ``context`` (the kind of file operation) only orders
+    the records that matched."""
+
+    def __init__(self) -> None:
+        self.core: list[str] = []
+        self.groups: list[list[str]] = [[]]
+        self.files: list[str] = []
+        self.context: list[str] = []
+        self._stems: dict[str, str] = {}
+        self._at = 0                # the group being filled
+
+    @staticmethod
+    def _useful(word: str, argument: bool = False) -> list[str]:
+        out = []
+        for token in re.findall(r"[^\W_]+", word):
+            token = token.lower()
+            stem = S._stem_word(token)
+            if not (len(token) < 3 or token.isdigit()
+                    or (token in _TOOL_NOISE
+                        and not (argument and token in _NOISE_AS_COMMAND_ONLY))
+                    or _STOPWORDS.fullmatch(token) or _STOPWORDS.fullmatch(stem)
+                    # a commit, a container id, a piece of a uuid
+                    or (re.fullmatch(r"[0-9a-f]{6,}", token) and re.search(r"\d", token))
+                    or len(stem) < 2):      # `aws` is a word though its stem is `aw`
+                out.append(token)
+        return out
+
+    def cut(self) -> int:
+        """The next words belong to another command. Returns the group that
+        was being filled, for `back` after a `$(...)` in the middle of one."""
+        # an empty one would be filled by the `$(...)` itself (`OUT=$(a b) c d`):
+        # what follows it is then a group of its own
+        was = self._at if self.groups[self._at] else -1
+        if self.groups[-1]:
+            self.groups.append([])
+        self._at = len(self.groups) - 1
+        return was
+
+    def back(self, group: int) -> None:
+        if group < 0:
+            self.cut()
+        else:
+            self._at = group
+
+    def word(self, word: str, argument: bool = False) -> None:
+        for token in self._useful(word, argument):
+            stem = S._stem_word(token)
+            if stem not in self._stems:
+                if len(self.core) >= TOOL_RECALL_MAX_TERMS:
+                    continue
+                self._stems[stem] = token
+                self.core.append(token)
+            if self._stems[stem] not in self.groups[self._at]:
+                self.groups[self._at].append(self._stems[stem])
+
+    def name(self, word: str, argument: bool = False, literal: bool = False) -> None:
+        """A word, or a name: one with a dot in it (`hooks.py`,
+        `api.example.org`, `.env`) or a file known without one (`Dockerfile`)."""
+        if len(word) > 100 or (not literal and re.search(r"[*?\[\]{}]", word)):
+            return          # a blob; a pattern (`nginx*`, `hooks*.py`) names no one thing
+        named = _FILE_NAME.fullmatch(word)
+        if not (named or _DOTFILE.fullmatch(word) or word.lower() in _BARE_FILE_NAMES):
+            # `deploy`, `config`: as a file's name still one common word
+            return self.word(word, argument)
+        # Whole, the name is its own evidence: `CLAUDE.md`, `test.py` and
+        # `db.py` are names though `claude`, `test` and `db` are no words here.
+        key = "." + word.lower()
+        base = re.sub(r"[\W_]", "", named.group(1) if named else word)
+        if (key in self._stems or len(self.files) >= TOOL_RECALL_MAX_FILES
+                or len(base) < 2 or not re.search(r"[^\W\d_]", base)):
+            return          # `a.py`: nothing that names a file
+        self._stems[key] = word
+        self.files.append(word)
+
+
+# around the words of a `$(...)` found inside double quotes (see _shell_words)
+_SUBST_OPEN, _SUBST_CLOSE = "$(", "$)"
+
+
+def _substitutions(text: str) -> list[str]:
+    """The commands a double-quoted string runs: its `$(...)` and backticks."""
+    found: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+        elif text.startswith("$((", i):         # arithmetic runs nothing
+            end = text.find("))", i)
+            i = n if end < 0 else end + 2
+        elif text.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text[j] == "\\":
+                    j += 1
+                elif text.startswith("<<", j) and not text.startswith("<<<", j):
+                    # a here-document: its text is no command and its brackets
+                    # close nothing (`git commit -m "$(cat <<'EOF' … EOF)"`);
+                    # _shell_words leaves the text out, the rest is the command's
+                    j, depth = n, 1
+                    break
+                elif text[j] == "'":          # `printf ')'`: no bracket of the command's
+                    end = text.find("'", j + 1)
+                    j = n - 1 if end < 0 else end
+                else:
+                    depth += (text[j] == "(") - (text[j] == ")")
+                j += 1
+            j = min(j, n)
+            found.append(text[i + 2:j - 1] if not depth else text[i + 2:])
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j
+            found.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return found
+
+
+def _shell_words(text: str, depth: int = 0) -> list[tuple[str, bool | None]]:
+    """The words of a shell line, each with whether any of it was quoted, and
+    its operators (`;`, `|`, `>`, a line break, ...) with None. Comments and
+    the bodies of here-documents are left out: they are not the command.
+    What a double-quoted word substitutes (`"$(git push)"`) is a command that
+    runs: its words come before the word, between _SUBST_OPEN and _SUBST_CLOSE.
+
+    Not `shlex`: it forgets what was quoted, and a quoted argument is a
+    message or a pattern where a bare one is a subcommand or a file."""
+    out: list[tuple[str, bool | None]] = []
+    buf: list[str] = []
+    in_word = quoted = False
+    wants_delimiter = tabbed = False    # the word after `<<` names where the body ends
+    bodies: list[tuple[str, bool]] = []     # here-documents that start after this line
+    i, n = 0, len(text)
+
+    def flush() -> None:
+        nonlocal in_word, quoted, wants_delimiter
+        if in_word:
+            word = "".join(buf)
+            if wants_delimiter:
+                bodies.append((word, tabbed))
+                wants_delimiter = False
+            else:
+                out.append((word, quoted))
+        buf.clear()
+        in_word = quoted = False
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if text[i + 1:i + 2] != "\n":           # a continued line is one line
+                buf.append(text[i + 1:i + 2])
+                in_word = True
+            i += 2
+        elif ch in "'\"":
+            j = i + 1
+            while j < n and text[j] != ch:
+                j += 2 if ch == '"' and text[j] == "\\" else 1
+            inner = text[i + 1:j]                   # unclosed: the rest of the text
+            if ch == '"' and depth < 3 and not wants_delimiter:   # `<<"$(x)"` runs nothing
+                for body in _substitutions(inner):
+                    out.append((_SUBST_OPEN, None))
+                    out.extend(_shell_words(body, depth + 1))
+                    out.append((_SUBST_CLOSE, None))
+            # what `sh -c "…"` hands on has its \" and \\ already read
+            buf.append(re.sub(r'\\(["\\$`])', r"\1", inner) if ch == '"' else inner)
+            in_word = quoted = True
+            i = j + 1
+        elif ch == "#" and not in_word:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch in " \t\r":
+            flush()
+            i += 1
+        elif ch == "\n":
+            flush()
+            out.append(("\n", None))
+            i += 1
+            for delimiter, tabs in bodies:
+                while i < n:
+                    end = text.find("\n", i)
+                    end = n if end < 0 else end
+                    line = text[i:end].rstrip("\r")
+                    i = min(end + 1, n)
+                    if (line.lstrip("\t") if tabs else line) == delimiter:
+                        break
+            bodies.clear()
+        elif ch in _SHELL_PUNCT:
+            flush()
+            j = i
+            while j < n and text[j] in _SHELL_PUNCT and text[j] != "\n":
+                j += 1
+            out.append((text[i:j], None))
+            wants_delimiter = text[i:j].endswith("<<") and not text[i:j].endswith("<<<")
+            tabbed = wants_delimiter and text[j:j + 1] == "-"      # `<<-`: tabs before the end
+            i = j + tabbed
+        else:
+            buf.append(ch)
+            in_word = True
+            i += 1
+    flush()
+    return out
+
+
+def _bash_terms(command: str, terms: _Terms, depth: int = 0) -> None:
+    head: str | None = None     # the command of the simple command being read
+    prefixed = False            # after `sudo`, `timeout`: their own options come first
+    shell = remote = False      # a `sh` or an `ssh` was seen: a quoted word may be a command
+    option = ""                 # the option right before this word
+    skip_next = False           # the target of a redirection
+    outer: list[tuple[Any, ...]] = []       # the commands a `(` interrupted
+    for word, quoted in _shell_words(command):
+        if quoted is None and word == _SUBST_OPEN:
+            # inside a quoted word: the command around it goes on afterwards,
+            # with the option the word may be the value of
+            outer.append((head, prefixed, shell, remote, terms.cut(), option, skip_next))
+            head, prefixed, shell, remote, option, skip_next = None, False, False, False, "", False
+            continue
+        if quoted is None and word == _SUBST_CLOSE:
+            while outer and len(outer[-1]) == 5:    # a `(` it never closed
+                outer.pop()
+            if outer:
+                head, prefixed, shell, remote, group, option, skip_next = outer.pop()
+                terms.back(group)
+            continue
+        if quoted is None:
+            # `;>out`: the end of a command and a redirection; `2>&1`: only the latter
+            for ch in re.sub(r"&?[<>]+&?", "", word):
+                if ch == ")" and outer and len(outer[-1]) == 5:     # back in `git -C $(pwd) push`
+                    head, prefixed, shell, remote, group = outer.pop()
+                    terms.back(group)
+                    option = ""
+                    continue
+                state = (head, prefixed, shell, remote)
+                head, prefixed, shell, remote, option = None, False, False, False, ""
+                group = terms.cut()
+                if ch == "(" and len(outer) < 8:
+                    outer.append((*state, group))
+            # `<(sort a.txt)` redirects nothing: it is a command
+            skip_next = ("<" in word or ">" in word) and not word.endswith("(")
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        word = word.strip("`")
+        after, option = option, ""
+        runs = quoted and depth < 2 and (
+            (shell and re.fullmatch(r"-\w*c", after) is not None) or (remote and not after))
+        if not word or (len(word) > 200 and not runs):
+            continue
+        if head is None:
+            if re.match(r"[A-Za-z_]\w*\+?=", word):     # VAR=value before the command
+                continue
+            if prefixed and (word.startswith("-") or word[0].isdigit()):
+                continue
+            name = re.split(r"[\\/]", word)[-1].lower()
+            if re.search(r"\s", name):
+                continue
+            if word.startswith("$"):        # "$EDITOR" x.py: a command, not a word
+                head = "$"
+                continue
+            if name in _SHELL_PREFIX:
+                prefixed = True
+                continue
+            head = name
+            shell, remote = name in _RUNS_A_STRING, name in _RUNS_ANY_STRING
+            terms.name(name)                # a command keeps its name, not its directory
+            continue
+        if runs:
+            terms.cut()
+            _bash_terms(word, terms, depth + 1)     # the command line handed to a shell
+            terms.cut()
+            continue
+        spaced = re.search(r"\s", word) is not None
+        rooted = re.match(r"[/~.$]|[A-Za-z]:[\\/]", word) is not None
+        address = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://([^/?#\s]*)", word)
+        if quoted:
+            if word.startswith("-") and not spaced:     # bash "-c" "…"
+                option = word
+                continue
+            # An option's value, or words: a message, a pattern, a script.
+            # A path or an address is one wherever it stands, and so is a
+            # bare `"hooks.py"` that is no option's value.
+            if (after or spaced) and not address and not (
+                    rooted and re.search(r"[\\/]", word)):
+                continue
+        elif word.startswith(("-", "+")):           # options
+            option = word
+            continue
+        elif word.lower() in _RUNS_A_STRING:        # docker exec app sh -c "…"
+            shell = True
+        if head in _TAKES_DIRS:
+            continue
+        if address:
+            terms.name(address.group(1).rsplit("@", 1)[-1].split(":")[0], True)
+            continue
+        word = re.sub(r"(::.*|(:\d+)+)$", "", word)     # pytest file.py::test, app.py:42
+        host, colon, path = word.partition(":")
+        if colon and path[:1] in ("/", "~") and not re.search(r"[\\/\s]", host):
+            terms.name(host.rsplit("@", 1)[-1], True)       # scp: user@host:/path
+            word = path
+        if re.search(r"[\\/]", word) or word.startswith("~"):
+            # A path: the directories go, a file's name stays. What does not
+            # start as a path (`deployment/shop-api`, `feature/nginx-reload`,
+            # `org/image:tag`) may be no path at all: its last part stays.
+            word = re.split(r"[\\/]", word)[-1]
+            if rooted or spaced:
+                if not (_FILE_NAME.fullmatch(word) or _DOTFILE.fullmatch(word)
+                        or word.lower() in _BARE_FILE_NAMES):
+                    continue
+            else:
+                word = word.split(":")[0]
+        elif word.startswith("$") or (head in _TAKES_TEXT and not _FILE_NAME.fullmatch(word)):
+            continue
+        elif "@" in word[1:]:
+            word = word.rsplit("@", 1)[-1]          # ssh user@host: the host
+        terms.name(word, True)
+
+
+def _tool_terms(tool_name: str, tool_input: dict[str, Any]) -> _Terms | None:
+    """The search terms of a tool call; None for a tool that gets no recall."""
+    terms = _Terms()
+    if tool_name == "Bash":
+        _bash_terms(str(tool_input.get("command") or "")[:4000], terms)
+    elif tool_name in _FILE_OPERATION:
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        # a path, not a pattern: `[slug].tsx` is the file's name
+        terms.name(re.split(r"[\\/]", path[-400:].rstrip("\\/"))[-1], literal=True)
+        if terms.files or terms.core:
+            terms.context.extend(_FILE_OPERATION[tool_name])
+    else:
+        return None
+    return terms
+
+
 @hook_group.command("tool-recall")
 @click.pass_context
 def tool_recall(ctx: click.Context) -> None:
-    """Skills/feedback matched on the tool input (Bash: command, Edit/Write: file_path)."""
+    """Skills/feedback matched on the tool input (Bash: command, Edit/Write: file name)."""
     data = _read_input()
     tool_name = str(data.get("tool_name") or "")
     session_id = str(data.get("session_id") or "unknown")
     tool_input = data.get("tool_input")
     if not isinstance(tool_input, dict):
+        _outcome(STATUS_SKIP, "skip:no-tool-input")
         return
 
-    if tool_name == "Bash":
-        query = str(tool_input.get("command") or "")[:200]
-    elif tool_name in ("Edit", "Write", "NotebookEdit"):
-        query = str(tool_input.get("file_path")
-                    or tool_input.get("notebook_path") or "")[:200]
-    else:
+    terms = _tool_terms(tool_name, tool_input)
+    if terms is None:
+        _outcome(STATUS_SKIP, "skip:other-tool", tool=tool_name[:40])
         return
-    if len(query) < 5:
+    if not terms.core and not terms.files:
+        _outcome(STATUS_SKIP, "skip:no-useful-terms", tool=tool_name[:40])
         return
-    query = _clean_query(query)
+    min_match = _env_share("SKILLMEM_TOOL_RECALL_MIN_MATCH", TOOL_RECALL_MIN_MATCH)
+    session_limit = _env_int("SKILLMEM_TOOL_RECALL_SESSION_LIMIT",
+                             TOOL_RECALL_SESSION_LIMIT, 1, 1000)
 
     # Lexical only: loading the embedding model costs ~1.2 s on EVERY tool call,
     # and a shell command or a path is a lexical query anyway. MEM_SEMANTIC=1 restores it.
     prev = os.environ.get("MEM_SEMANTIC")
     os.environ.setdefault("MEM_SEMANTIC", "0")
+    slugs: list[str] = []
+    errors: list[str] = []
+    context = ""
+    detail: dict[str, Any] = {"tool": tool_name[:40], "min_match": min_match}
     try:
         conn = _connect(ctx)
-        seen = _read_seen(session_id)
-        slugs: list[str] = []
-        context = _recall_sections(
-            conn, query, seen=seen,
-            skills_limit=2, fb_limit=2, body_chars=250,
-            fb_header="### Rules/warnings from feedback:",
-            skills_header="### Similar past tasks (skills):",
-            min_strength=0.3,
-            budget=1000,
-            emitted_slugs=slugs,
-        )
+        kinds = ("feedback", "skill")
+        words: dict[str, set[str]] = {}     # slug -> the call's words it holds
+        named: set[str] = set()         # the records that hold a file name of the call
+        try:
+            for word in terms.core:
+                for slug in S.rows_holding(conn, word, kinds=kinds):
+                    words.setdefault(slug, set()).add(word)
+            for name in terms.files:
+                named |= S.rows_holding(conn, name, kinds=kinds, phrase=True)
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+            words, named = {}, set()
+        # Enough of the words of one command, and never one word alone: one
+        # shared word is what an unrelated record has in common with anything.
+        relevant, best = set(named), 0.0
+        for group in filter(None, terms.groups):
+            need = max(math.ceil(min_match * len(group) - 1e-9), 2) if min_match > 0 else 1
+            for slug, has in words.items():
+                n = len(has.intersection(group))
+                best = max(best, n / len(group))
+                if n >= need:
+                    relevant.add(slug)
+        held = {slug for slug, n in _shown_counts(session_id).items() if n >= session_limit}
+        detail.update(terms=len(terms.core), files=len(terms.files), named=len(named),
+                      best=round(best, 2), relevant=len(relevant), held=len(relevant & held))
+        if relevant - held:
+            # the search ranks them; it finds a record by any word of the query
+            context = _recall_sections(
+                conn, " ".join(terms.core + terms.files + terms.context),
+                seen=_read_seen(session_id) | held, errors=errors, only=relevant,
+                skills_limit=2, fb_limit=2, body_chars=250,
+                fb_header="### Rules/warnings from feedback:",
+                skills_header="### Similar past tasks (skills):",
+                min_strength=0.3,
+                budget=1000,
+                emitted_slugs=slugs,
+            )
     finally:
         if prev is None:
             os.environ.pop("MEM_SEMANTIC", None)
     _append_seen(session_id, slugs)
-    _log_line("tool-recall", session_id[:8], tool_name, len(slugs),
-              ",".join(slugs), len(context))
+    _append_shown(session_id, slugs)
+    _recall_outcome(context, errors, n=len(slugs), slugs=list(slugs), chars=len(context), **detail)
     if not context.strip():
         return
     _emit("PreToolUse", f"🔧 Tool-recall (context for {tool_name}):\n{context}")
@@ -920,15 +1791,27 @@ def test_witness(ctx: click.Context) -> None:
             # interrupted, moved to the background, or a tolerated non-zero exit
             or any(response.get(k) for k in ("interrupted", "backgroundTaskId",
                                              "timedOutAfterMs", "returnCodeInterpretation"))):
+        _outcome(STATUS_SKIP, "skip:not-a-finished-bash-call")
         return
     command = tool_input.get("command")
     if not isinstance(command, str):
+        _outcome(STATUS_SKIP, "skip:no-command")
         return
     command = command.replace("2>&1", "").strip()
-    if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & set(command.split()):
+    try:
+        # the arguments as the runner gets them: `"--collect-only"` is the
+        # option, `-k "not --help"` is one value; `--collect-only=…` too
+        options = {word.split("=")[0] for word in shlex.split(command)}
+    except ValueError:      # an unclosed quote: no shell ran this as written
+        options = set(_NOT_A_RUN)
+    if not _TEST_RUNNER.fullmatch(command) or _NOT_A_RUN & (options | set(command.split())):
+        _outcome(STATUS_SKIP, "skip:not-a-test-run")
         return
-    S.witness_path((ctx.obj or {}).get("db_path")).touch()
-    _log_line("test-witness", str(data.get("session_id") or "unknown")[:8])
+    # by the tool call's id and its session: one run backs one confirmation,
+    # in the session that ran it (storage.reinforce)
+    S.record_test_run((ctx.obj or {}).get("db_path"), run_id=data.get("tool_use_id"),
+                      session_id=data.get("session_id"))
+    _outcome(STATUS_OK, "witnessed")
 
 
 # --------------------------------------------------------------------------- #
@@ -942,6 +1825,7 @@ def mcp_guard() -> None:
     conf = Path.home() / ".claude.json"
     base = Path.home() / ".claude" / "mcp-baseline.txt"
     if not conf.exists() or not base.exists():
+        _outcome(STATUS_SKIP, "skip:no-baseline")
         return
     actual = set((json.loads(conf.read_text(encoding="utf-8")).get("mcpServers") or {}).keys())
     expected = {
@@ -984,13 +1868,34 @@ def _matching_files(directory: Path, pattern: str) -> list[Path]:
             if fnmatchcase(_filename_key(p.name), _filename_key(pattern)) and p.is_file()]
 
 
+def _history_excerpt(body: str, limit: int = 600) -> str:
+    """What the next session is shown of a note: its beginning. Of a note
+    with a part added below the model's recap, the beginning of both: what
+    the session did last is under the recap, however long the recap is."""
+    head, mark, later = ("\n" + body).partition("\n" + _AFTER_RECAP)
+    if not mark or len(body) <= limit:
+        return body[:limit]
+    # the heading has said that no model read this part
+    later = "\n".join(l for l in later.splitlines()
+                      if l.strip() and not l.startswith("_Mechanical recap"))
+    tail = f"{_AFTER_RECAP}\n{later}"[:limit * 2 // 5].rstrip()
+    head = head.strip()
+    if len(head) + 1 + len(tail) <= limit:
+        return f"{head}\n{tail}".strip()
+    return head[:limit - len(tail) - 2].rstrip() + "…\n" + tail
+
+
 @hook_group.command("session-history")
 def session_history() -> None:
     """Top-3 freshest session-*.md from project memory → "where we left off" context."""
     data = _read_input()
     _prune_dedup_files()
+    if resumed(data):
+        _outcome(STATUS_SKIP, "skip:resume")
+        return
     memory_dir = _memory_dir_for(data)
     if memory_dir is None:
+        _outcome(STATUS_SKIP, "skip:no-memory-dir")
         return
     def mtime(p: Path) -> float:
         try:
@@ -1006,7 +1911,9 @@ def session_history() -> None:
             continue
         # Strip yaml frontmatter (---...---) and blank lines.
         body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)
-        body = "\n".join(l for l in body.splitlines() if l.strip())[:600]
+        # a note written before 0.13.1 is on disk as the model wrote it
+        body = S.scrub(body)
+        body = _history_excerpt("\n".join(l for l in body.splitlines() if l.strip()))
         if body:
             sections += f"\n\n### [{f.stem}] origin=derived\n{body}…"
     if not sections:
@@ -1087,6 +1994,16 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 RECAP_MODEL = os.environ.get("SKILLMEM_RECAP_MODEL", "claude-haiku-4-5-20251001")
 RECAP_TIMEOUT = _env_int("SKILLMEM_RECAP_TIMEOUT", 85, 5, 600)
 RECAP_MAX_TRANSCRIPT = 51_200  # last 50KB of filtered text
+
+
+def recap_stop_calls_model() -> bool:
+    """SKILLMEM_RECAP_STOP_MODEL=1: Stop's recap is the model's, as it was
+    through 0.13.0. Without it Stop writes the mechanical note and the model
+    is called once, when the session ends."""
+    return os.environ.get("SKILLMEM_RECAP_STOP_MODEL") == "1"
+
+
+RECAP_SCRUB_MARGIN = 4_096     # see _recap: longer than a secret, a private key included
 # Stop fires after every assistant turn: at most one model call per session
 # per interval, and one note per session per day.
 RECAP_MIN_INTERVAL = _env_int("SKILLMEM_RECAP_MIN_INTERVAL", 600, 0, 86_400)
@@ -1101,10 +2018,25 @@ RECAP_SAFETY_FLAGS = ["--tools", "", "--strict-mcp-config"]
 # Hygiene, not safety: a persisted transcript leaves a ghost session per call.
 # Worth dropping on an older CLI rather than losing the recap.
 RECAP_HYGIENE_FLAGS = ["--no-session-persistence"]
+# The summariser's session runs no hooks at all: none of memory's (their
+# output would be summarised with the transcript, their runs counted with the
+# owner's) and none of the owner's own. Worth dropping on a CLI without
+# `--settings`: memory hooks still do nothing there (RECAP_CHILD_ENV).
+RECAP_NO_HOOKS_SETTINGS = '{"disableAllHooks": true}\n'
 # SessionEnd hooks get at most 60s in all: the final recap asks for less time
 # and gives less input than Stop's.
-RECAP_TIMEOUT_FINAL = min(RECAP_TIMEOUT, 45)
+RECAP_TIMEOUT_FINAL = _env_int("SKILLMEM_RECAP_TIMEOUT_FINAL", min(RECAP_TIMEOUT, 45), 5, 600)
 RECAP_MAX_TRANSCRIPT_FINAL = 20_480
+# a final recap that found every slot busy waits for one while at least this
+# many seconds would be left for the model's answer
+RECAP_FINAL_MIN_CALL = 20
+# Inside a hook the model's answer has to leave time for what follows it, or
+# the watchdog ends a recap whose answer had arrived: the wait for the note's
+# lock (up to 5s), the write, and the index, which waits for a busy database
+# no longer than what is left (_index_note). So the two budgets above act up
+# to 75s from the start of a Stop hook and 40s from the start of a SessionEnd
+# one (RECAP_HOOK_LIMIT less the watchdog's margin less this).
+RECAP_RESERVE = 15
 
 
 def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
@@ -1154,6 +2086,26 @@ def _release(lock: Any) -> None:
         lock.close()
 
 
+def _no_hooks_flags() -> list[str]:
+    """``--settings <file>`` for the summariser. A file, not the JSON itself:
+    quotes in an argument do not survive `claude.cmd` on Windows. The file is
+    written again whenever it is not exactly these settings."""
+    path = _state_dir() / "recap-child-settings.json"
+    try:
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            current = None
+        if current != RECAP_NO_HOOKS_SETTINGS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+            tmp.write_text(RECAP_NO_HOOKS_SETTINGS, encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        return []
+    return ["--settings", str(path)]
+
+
 def _acquire_recap_slot() -> Any:
     """Take one of RECAP_MAX_PARALLEL slots; None when all are busy.
     Release it with ``_release``."""
@@ -1184,11 +2136,33 @@ def _note_basis(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _publish_note(outfile: Path, basis: int, text: str,
+# what a session did after the model's recap of it, added below that recap
+_AFTER_RECAP = "## AFTER THIS RECAP (mechanical)"
+
+
+def _model_note(path: Path) -> tuple[str, int] | None:
+    """What a model wrote in the note on disk, and how much of the transcript
+    it had read. None: there is no note, or it is the mechanical one."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.strip() or "\n  recap: mechanical\n" in text[:2000]:
+        return None
+    head, rule, body = text[4:].partition("\n---\n") if text.startswith("---\n") else ("", "", "")
+    if not rule:            # no front matter: all of it is someone's text
+        head, body = "", text
+    read = (re.search(r"^\s*model_transcript_bytes:\s*(\d+)\s*$", head, re.M)
+            or re.search(r"^\s*transcript_bytes:\s*(\d+)\s*$", head, re.M))
+    return body.split("\n" + _AFTER_RECAP, 1)[0].strip(), int(read.group(1)) if read else 0
+
+
+def _publish_note(outfile: Path, basis: int, text: str | Callable[[], str],
                   index: Callable[[Path], None] | None = None) -> str:
     """Compare-and-swap the note: re-read the basis INSIDE a short lock, which
     covers the write and ``index`` (the database copy), not the model call, so
-    whoever read less of the transcript never lands last in either."""
+    whoever read less of the transcript never lands last in either. A callable
+    ``text`` is asked under the lock and may decline with ""."""
     path = outfile.with_name(outfile.name + ".publock")
     lock = None
     for _ in range(250):  # ~5s worth of tries; the holder may be indexing
@@ -1202,9 +2176,15 @@ def _publish_note(outfile: Path, basis: int, text: str,
         written = _note_basis(outfile)
         if written > basis:
             return f"skip:stale basis={basis} < written={written}"
+        if callable(text):      # from the note as it is now, not as it was read
+            text = text()
+            if not text:
+                return "skip:model-note-stands"
         tmp = outfile.with_name(outfile.name + f".tmp-{os.getpid()}")
         try:
-            tmp.write_text(text, encoding="utf-8")
+            # a model's summary of a transcript: what the transcript quoted
+            # (a key, a password, an address) is not written down
+            tmp.write_text(S.scrub(text), encoding="utf-8")
             os.replace(tmp, outfile)
         except OSError as exc:
             try:
@@ -1216,10 +2196,147 @@ def _publish_note(outfile: Path, basis: int, text: str,
             try:
                 index(outfile)
             except Exception as exc:
-                return f"index-failed {type(exc).__name__}"
+                # the type, SQLite's name for the error and the step: never
+                # the message, which can quote the note (INV-10)
+                return " ".join(filter(None, (
+                    "index-failed", type(exc).__name__,
+                    str(getattr(exc, "sqlite_errorname", "") or ""),
+                    str(getattr(exc, "recap_phase", "") or ""))))
     finally:
         _release(lock)
     return ""
+
+
+def _index_note(path: Path, *, patience_ms: int | None = None) -> None:
+    """The note's record in the database. A failure carries the step that
+    refused (``recap_phase``): the log line says it (see _publish_note)."""
+    from . import storage as _S
+    from .migrate import import_file
+
+    def patience(conn: Any) -> None:
+        # Inside a hook a busy database is waited for only as long as the
+        # watchdog leaves, asked again before each step: the line then says
+        # what refused, not "watchdog".
+        ms = patience_ms
+        if _event is not None and "limit" in _event:
+            left = _event["limit"] - (time.monotonic() - _event["started"]) - 2
+            ms = max(0, int(left * 1000)) if ms is None else min(ms, max(0, int(left * 1000)))
+        if ms is not None and ms < int(conn.execute("PRAGMA busy_timeout").fetchone()[0]):
+            conn.execute(f"PRAGMA busy_timeout = {ms}")
+
+    phase = "connect"
+    try:
+        conn = _S.connect(_S.default_db_path())
+        try:
+            phase = "schema"
+            patience(conn)
+            _S.init_schema(conn)
+            phase = "import"
+            patience(conn)
+            import_file(conn, path)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        try:
+            exc.recap_phase = f"phase={phase}"     # type: ignore[attr-defined]
+        except Exception:
+            pass
+        raise
+
+
+# A marker whose note is not there yet belongs to a recap about to write it.
+_UNINDEXED_GRACE = 600
+
+
+def _unindexed_marker(session_id: str, note: Path) -> Path:
+    """Exists from before a note is written until its index write succeeds: a
+    refused write, a watchdog or a kill in between leaves it for a later run."""
+    return (_state_dir() / "recap-unindexed"
+            / f"{_safe_session(session_id)}--{_safe_session(note.stem)}.path")
+
+
+def _mark_unindexed(session_id: str, note: Path) -> bool:
+    marker = _unindexed_marker(session_id, note)
+    tmp = marker.with_name(f"{marker.name}.tmp-{os.getpid()}")
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        # the note, and the database it was for: the queue is one per state
+        # directory, and another database's recap must not take the note in
+        tmp.write_text(f"{note}\n{S.default_db_path()}", encoding="utf-8")
+        os.replace(tmp, marker)        # whole or not at all
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _index_tracked(session_id: str, note: Path) -> None:
+    _index_note(note)
+    try:
+        _unindexed_marker(session_id, note).unlink()
+    except OSError:
+        pass
+
+
+def _index_left_behind(session_id: str | None, *, limit: int) -> None:
+    """Index notes whose index write did not finish: this session's, or with
+    None anyone's. No model call. It stops at the first refusal (the database
+    is still not taking writes) and does not wait long for a busy one."""
+    pattern = f"{_safe_session(session_id)}--*.path" if session_id else "*.path"
+
+    def age(marker: Path) -> tuple[float, str]:
+        try:
+            return marker.stat().st_mtime, marker.name
+        except OSError:
+            return 0.0, marker.name
+
+    def later(marker: Path) -> None:
+        """To the back of the queue: the same few must not be the only ones tried."""
+        try:
+            os.utime(marker)
+        except OSError:
+            pass
+
+    try:        # oldest first
+        markers = sorted(_matching_files(_state_dir() / "recap-unindexed", pattern),
+                         key=age)[:limit]
+    except OSError:
+        return              # the usual case: no such directory
+    for marker in markers:
+        try:
+            wanted, _, base = marker.read_text(encoding="utf-8").strip().partition("\n")
+            if base.strip() and (os.path.realpath(base.strip())
+                                 != os.path.realpath(S.default_db_path())):
+                later(marker)
+                continue        # another database's note: its own recap indexes it
+            note = Path(wanted.strip())
+            ours = note.name.startswith("session-") and note.suffix == ".md"
+            if ours and not note.is_file():
+                if time.time() - marker.stat().st_mtime < _UNINDEXED_GRACE:
+                    continue    # a recap in flight has not written it yet
+                ours = False    # never written, or the owner removed it
+        except (OSError, ValueError):
+            continue
+        lock = _try_lock(note.with_name(note.name + ".publock")) if ours else None
+        if ours and lock is None:
+            later(marker)
+            continue        # being published right now: that run indexes it
+        try:
+            if ours:
+                _index_note(note, patience_ms=1000)
+                _note(f"indexed-late {note.name}")
+            marker.unlink()
+        except sqlite3.Error:
+            return          # the database: the next note would fare no better
+        except Exception:
+            later(marker)   # this note (a file the importer refuses): the others still go
+            continue
+        finally:
+            _release(lock)
 
 
 _SYNTHETIC_TURN_PREFIXES = ("<task-notification>", "<local-command", "<command-",
@@ -1259,17 +2376,99 @@ def _filter_transcript(path: Path) -> str:
     return "\n".join(out)
 
 
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+
+def _note_line(text: str, limit: int) -> str:
+    """One line of the mechanical note; a cut is marked. Not `_one_line`:
+    that is recall's, and a second function of the name replaced it."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _mechanical_note(path: Path, start: int = 0) -> str:
+    """A recap put together from the transcript with no model: what was
+    asked, what was run and changed, how it ended. Only what the transcript
+    states; what takes judgement (decisions, new rules) is not written. Each
+    quoted text is filtered before it is cut short: half a secret is not one
+    the filter knows. ``start``: the byte of the transcript to read from."""
+    asked: list[str] = []
+    files: dict[str, None] = {}
+    tools: dict[str, int] = {}
+    answer, answered = "", True
+    with path.open("rb") as fh:
+        fh.seek(start)
+        for raw in fh:
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
+                continue
+            message = rec.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            blocks = ([{"type": "text", "text": content}] if isinstance(content, str)
+                      else [b for b in content if isinstance(b, dict)]
+                      if isinstance(content, list) else [])
+            text = " ".join(b["text"] for b in blocks
+                            if b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
+            if rec["type"] == "user":
+                # a tool's result and Claude Code's own plumbing are not requests
+                if text and not text.startswith(_SYNTHETIC_TURN_PREFIXES):
+                    asked.append(text)
+                    answered = False
+                continue
+            for b in blocks:
+                if b.get("type") != "tool_use" or not isinstance(b.get("name"), str):
+                    continue
+                tools[b["name"]] = tools.get(b["name"], 0) + 1
+                given = b.get("input") if isinstance(b.get("input"), dict) else {}
+                target = given.get("file_path") or given.get("notebook_path")
+                if b["name"] in _EDIT_TOOLS and isinstance(target, str):
+                    files.pop(target, None)
+                    files[target] = None        # the latest edit last
+            if text:
+                answer, answered = text, True
+    if not asked:
+        return ""
+    out = ["_Mechanical recap: put together from the transcript, no model read it._", ""]
+    if not answered:
+        out += ["## UNFINISHED",
+                f"- The last request got no answer: {_note_line(S.scrub(asked[-1]), 300)}", ""]
+    done = []
+    if files:
+        names = list(files)[-20:]
+        done.append(f"- Files changed ({len(files)}): " + ", ".join(names))
+    if tools:
+        ranked = sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        done.append("- Tools used: " + ", ".join(f"{name} ×{n}" for name, n in ranked))
+    if answer:
+        done.append(f"- The last answer began: {_note_line(S.scrub(answer), 300)}")
+    if done:
+        out += ["## DONE", *done, ""]
+    out += [f"## REQUESTS (the last {min(len(asked), 5)} of {len(asked)})",
+            *(f"- {_note_line(S.scrub(t), 200)}" for t in asked[-5:])]
+    return "\n".join(out)
+
+
 @hook_group.command("session-recap")
 def session_recap() -> None:
     """Session recap via `claude -p` → session note in the project's memory/."""
     if os.environ.get("SKILLMEM_NO_RECAP") == "1":
+        _outcome(STATUS_SKIP, "skip:disabled")   # without reading stdin, as before
         return
-    # Leave room for locks, publication and indexing before the 50s watchdog.
+    data = _read_input()
+    # Stop and SessionEnd are given different time by Claude Code. An event
+    # with another name, or none, is held to Stop's.
+    final = str(data.get("hook_event_name") or "") == "SessionEnd"
+    limit = RECAP_HOOK_LIMIT["SessionEnd" if final else "Stop"] - RECAP_WATCHDOG_MARGIN
+    if _event is not None and "rearm" in _event:
+        _event["rearm"](limit)
     # Manual recaps keep their separately configured model budget.
-    run_recap(_read_input(), timeout=35)
+    run_recap(data, answer_by=limit - RECAP_RESERVE)
 
 
-def _debounced(stamp: Path, session_id: str) -> bool:
+def _debounced(stamp: Path, session_id: str = "") -> bool:
     try:
         age = time.time() - stamp.stat().st_mtime
     except OSError:
@@ -1278,16 +2477,41 @@ def _debounced(stamp: Path, session_id: str) -> bool:
     # file's mtime and time.time() come from different clocks, and the
     # debounce let a second recap through (CI, windows py3.12). Minutes in the
     # future is a clock set back; that stamp must not block recaps forever.
-    if -2 <= age < RECAP_MIN_INTERVAL:
-        _log_line("session-recap", session_id[:8],
-                  f"skip:debounce {int(age)}s < {RECAP_MIN_INTERVAL}s")
-        return True
-    return False
+    return -2 <= age < RECAP_MIN_INTERVAL
 
 
-def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
+# Not a recap that chose to wait: one that cannot run here until someone fixes
+# the machine. Named "skip:" for `skillmem recap`'s callers, counted as failed.
+_RECAP_BROKEN = ("skip:no-claude-cli", "skip:unsafe-cli", "skip:memory-dir",
+                 "skip:unreadable")
+
+
+def run_recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     """The recap itself, callable from the hook and from `skillmem recap`.
-    Returns "" when the note and its record were written, else why not."""
+    Returns "" when the note and its record were written, else why not.
+    That answer is the invocation's one line in the hook log.
+    ``answer_by``: seconds from the start of the invocation by which the
+    model's answer is needed, whatever the configured budget (the hook's)."""
+    own = _event_begin("session-recap") if _event is None else None   # `skillmem recap`
+    if own is not None:
+        _event_input(data)
+    try:
+        problem = _recap(data, answer_by=answer_by)
+    except Exception as exc:
+        if own is not None:
+            _event_end(own, STATUS_FAILED, f"error {type(exc).__name__}")
+            _event_forget(own)
+        raise           # inside a hook the boundary writes the same line
+    _outcome(STATUS_OK if not problem else
+             STATUS_SKIP if problem.startswith("skip:")
+             and not problem.startswith(_RECAP_BROKEN) else STATUS_FAILED, problem)
+    if own is not None:
+        _event_end(own)
+        _event_forget(own)
+    return problem
+
+
+def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     session_id = str(data.get("session_id") or "")
     tp = data.get("transcript_path")
     if not session_id or not tp:
@@ -1296,13 +2520,17 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     if not transcript.is_file():
         return "skip:no-transcript"
 
+    # A note an earlier recap wrote and could not index goes in first, whatever
+    # becomes of this recap: debounced, refused by the model, or after midnight.
+    _index_left_behind(session_id, limit=3)
+
     # The rate limit is checked before the transcript is read. SessionEnd, the
     # session's last word, and a recap asked for by hand are never limited.
     is_session_end = str(data.get("hook_event_name") or "") == "SessionEnd"
     force = (is_session_end or bool(data.get("force"))
              or os.environ.get("SKILLMEM_RECAP_FORCE") == "1")
     stamp = _recap_stamp(session_id)
-    if not force and _debounced(stamp, session_id):
+    if not force and _debounced(stamp):
         return "skip:debounce"
 
     try:
@@ -1317,7 +2545,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     try:
         memory_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        _log_line("session-recap", session_id[:8], f"skip:memory-dir {type(exc).__name__}")
         return f"skip:memory-dir {type(exc).__name__}"
 
     # one note per session per day, rewritten by a later recap
@@ -1335,11 +2562,98 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     if not filtered.strip():
         return "skip:no-text"
     cap = RECAP_MAX_TRANSCRIPT_FINAL if is_session_end else RECAP_MAX_TRANSCRIPT
-    payload = filtered.encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+    # Filtered before it leaves the machine. A little more than the window is
+    # filtered and then cut, so a secret lying across the window's edge is
+    # seen whole and does not leave its tail.
+    payload = S.scrub(filtered.encode("utf-8")[-(cap + RECAP_SCRUB_MARGIN):].decode(
+        "utf-8", errors="replace")).encode("utf-8")[-cap:].decode("utf-8", errors="replace")
+
+    # The date and the session, the same for every rewrite of the note. Not a
+    # line of the answer: the first one is whatever the model opened with.
+    desc = f"Session recap {day} ({sid})"
+
+    def index(path: Path) -> None:
+        _index_tracked(session_id, path)
+
+    def publish(summary: str, *, mechanical: bool = False) -> str:
+        ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def note(body: str, *extra: str) -> str:
+            # before the note is written: a kill between the write and the
+            # index must not leave a note nothing will index
+            if not _mark_unindexed(session_id, outfile):
+                _note("no-unindexed-marker")
+            return ("---\n"
+                    f"name: {slug}\n"
+                    f"description: {json.dumps(desc, ensure_ascii=False)}\n"
+                    "metadata:\n"
+                    "  type: note\n"
+                    "  origin: derived\n"
+                    f"  source_session: {session_id}\n"
+                    f"  ended_at: {ended}\n"
+                    f"  transcript_bytes: {basis}\n"
+                    + "".join(f"  {line}\n" for line in extra) +
+                    "---\n\n"
+                    f"{body}\n")
+
+        def without_a_model() -> str:
+            # Under the publish lock: the note is read as it is now. What a
+            # model wrote is never replaced by a list of requests, also when
+            # its recap landed while this one was being put together: it
+            # stays whole, and what the session did after it goes below it.
+            models = _model_note(outfile)
+            if models is None:
+                return note(summary, "recap: mechanical") if summary else ""
+            body, read = models
+            later = _mechanical_note(transcript, read)
+            if not later:
+                return ""
+            return note(f"{body}\n\n{_AFTER_RECAP}\n" + later.replace("\n## ", "\n### "),
+                        f"model_transcript_bytes: {read}")
+
+        return _publish_note(outfile, basis, without_a_model if mechanical else note(summary),
+                             index)
+
+    def mechanical_note() -> str:
+        """The note that needs no model, no `claude` and no slot, written
+        whenever the transcript has grown past the note on disk: the
+        mechanical recap, or under a model's recap what was done after it."""
+        models = _model_note(outfile) is not None
+        grown = _note_basis(outfile) < basis
+        if models and not grown:
+            return "skip:model-note-stands"
+        summary = "" if models else _mechanical_note(transcript)
+        if not models and not summary:
+            return "skip:no-text"
+        if not grown:
+            return "skip:unchanged"
+        problem = publish(summary, mechanical=True)
+        if not problem:
+            _note(f"wrote {outfile.name} (mechanical)")
+        return problem
+
+    # The mechanical note first. The model's recap, when one is made below,
+    # replaces it; when none is (Stop, every slot busy, no answer in time),
+    # this is the note that stays.
+    as_before = recap_stop_calls_model()     # the model on Stop, and no mechanical note
+    by_model = force or as_before
+    if not as_before:
+        problem = mechanical_note()
+        if not by_model:
+            if problem and problem != "skip:model-note-stands":
+                return problem
+            try:        # the attempt, for the rate limit above
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(str(os.getpid()), encoding="utf-8")
+            except OSError:
+                pass
+            if problem:
+                return problem
+            _index_left_behind(None, limit=5)
+            return ""
 
     claude_bin = shutil.which("claude") or shutil.which("claude.cmd")
     if not claude_bin:
-        _log_line("session-recap", session_id[:8], "skip:no-claude-cli")
         return "skip:no-claude-cli"
     # One recap per session at a time: the stamp is checked early and written
     # late, so two Stops could both pass it.
@@ -1350,7 +2664,6 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
     session_lock = _try_lock(stamp.with_suffix(".lock"))
     if session_lock is None and stamp.parent.is_dir():
         if not force:
-            _log_line("session-recap", session_id[:8], "skip:concurrent-same-session")
             return "skip:concurrent-same-session"
         # the final recap waits a little for a Stop recap in flight, then goes
         # anyway: publication is compare-and-swap on the transcript basis
@@ -1360,21 +2673,36 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
             if session_lock is not None:
                 break
         if session_lock is None:
-            _log_line("session-recap", session_id[:8], "note:final-over-lock")
+            _note("final-over-lock")
     # no lock dir: proceed rather than lose the recap
     # the stamp read above was only a fast path: another Stop may have run
     # start to finish since, so it is decided again under the lock
-    if not force and _debounced(stamp, session_id):
+    if not force and _debounced(stamp):
         _release(session_lock)
         return "skip:debounce"
 
     slot = _acquire_recap_slot()
-    if slot is None and not force:
-        _log_line("session-recap", session_id[:8], "skip:busy")
+    if slot is None and is_session_end:
+        # The final recap keeps to the limit too: many sessions closed at once
+        # each started a `claude -p`. It waits for a slot while a model call
+        # would still fit in what is left of the hook's time.
+        patience = 10.0
+        if answer_by is not None and _event is not None:
+            patience = (answer_by - (time.monotonic() - _event["started"])
+                        - RECAP_FINAL_MIN_CALL)
+        until = time.monotonic() + patience
+        while slot is None and time.monotonic() < until:
+            time.sleep(0.25)
+            slot = _acquire_recap_slot()
+    if slot is None and (is_session_end or not force):
         _release(session_lock)
+        if as_before and is_session_end:
+            # through 0.13.0 the final recap ran without a slot: the
+            # session's last work is not left with no note at all
+            mechanical_note()
         return "skip:busy"
-    if slot is None:     # the final recap is not dropped for a busy slot
-        _log_line("session-recap", session_id[:8], "note:final-runs-without-slot")
+    if slot is None:     # asked for by hand: the owner's call is not dropped
+        _note("final-runs-without-slot")
     # the attempt, not the success: a failing model gets no call per turn
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
@@ -1383,82 +2711,81 @@ def run_recap(data: dict[str, Any], *, timeout: int | None = None) -> str:
         pass
 
     budget = RECAP_TIMEOUT_FINAL if is_session_end else RECAP_TIMEOUT
-    if timeout is not None:
-        budget = min(budget, timeout)
-    deadline = time.time() + budget
+    if answer_by is not None and _event is not None:
+        # what the waits above took comes out of the model's time, not out of
+        # the time kept for publishing its answer
+        spent = time.monotonic() - _event["started"]
+        budget = min(budget, int(answer_by - spent))
+        if budget < 5:      # no call that could not be waited for
+            _release(slot)
+            _release(session_lock)
+            return "timeout before the model call"
+    deadline = time.monotonic() + budget
 
     def _run(flags: list[str]) -> tuple[str, int, str]:
-        left = max(5, int(deadline - time.time()))
-        proc = subprocess.run(
+        # one deadline for the call and its retries
+        left = deadline - time.monotonic()
+        if left < 3:        # a retry with no time to answer in is not started
+            raise subprocess.TimeoutExpired(claude_bin, budget)
+        proc = _run_child(
             [claude_bin, "-p", "--model", RECAP_MODEL, *flags],
             input=(RECAP_PROMPT + payload + "\n---\n").encode("utf-8"),
-            capture_output=True, timeout=left,
+            timeout=left,
             # the child's own Stop hook must not recap the recap
-            env={**os.environ, "SKILLMEM_NO_RECAP": "1"},
+            env={**os.environ, "SKILLMEM_NO_RECAP": "1", RECAP_CHILD_ENV: "1"},
         )
         return (proc.stdout.decode("utf-8", errors="replace").strip(),
                 proc.returncode,
                 proc.stderr.decode("utf-8", errors="replace")[-500:])
 
-    summary, code = "", -1
+    summary, code, failure = "", -1, ""
+    # worth dropping on a CLI that does not know them, one retry each
+    optional = {"no-hooks-unsupported": _no_hooks_flags(),
+                "no-persistence-unsupported": RECAP_HYGIENE_FLAGS}
+    dropped: list[str] = []
+    gone: list[str] = []      # the flags themselves, as an error would name them
+    if not optional["no-hooks-unsupported"]:      # nowhere to put the settings file
+        del optional["no-hooks-unsupported"]
+        dropped.append("no-hooks-settings-unwritable")
     try:
-        summary, code, err = _run([*RECAP_SAFETY_FLAGS, *RECAP_HYGIENE_FLAGS])
-        # retried only for a flag the CLI did not understand, and only without HYGIENE
-        if code != 0 and not summary and _UNKNOWN_FLAG_RE.search(err):
+        while True:
+            summary, code, err = _run(
+                [*RECAP_SAFETY_FLAGS, *(f for flags in optional.values() for f in flags)])
+            # retried only for a flag the CLI did not understand, and never
+            # without the SAFETY flags
+            if code == 0 or summary or not _UNKNOWN_FLAG_RE.search(err):
+                break
             if any(f and f in err for f in RECAP_SAFETY_FLAGS):
-                _log_line("session-recap", session_id[:8],
-                          "skip:unsafe-cli — safety flags unsupported, no recap")
                 _release(slot)
                 return "skip:unsafe-cli"
-            summary, code, _ = _run(RECAP_SAFETY_FLAGS)
-            if code == 0:
-                _log_line("session-recap", session_id[:8],
-                          "note:no-persistence-unsupported")
+            # nothing left to drop, or it names a flag it was not given
+            if not optional or any(flag in err for flag in gone):
+                break
+            # the one it named; all of them when it named none
+            unknown = [n for n, flags in optional.items() if flags[0] in err] or list(optional)
+            for name in unknown:
+                gone.append(optional.pop(name)[0])
+            dropped += unknown
     except subprocess.TimeoutExpired:
-        _log_line("session-recap", session_id[:8], f"timeout after {budget}s")
+        failure = f"timeout after {budget}s"
     except Exception as exc:
-        _log_line("session-recap", session_id[:8], f"error {type(exc).__name__}")
+        failure = f"error {type(exc).__name__}"
     finally:
         _release(slot)
         _release(session_lock)    # publish below has its own lock
+        for name in dropped:      # also when the call then failed
+            _note(name)
     # a non-zero exit's text is an error message, not a recap
+    # one failure, named once: a timeout is not also an empty answer
+    if failure:
+        return failure
     if code != 0 or len(summary) < 100:
-        _log_line("session-recap", session_id[:8],
-                  f"empty/failed rc={code} len={len(summary)} transcript={len(payload)}b")
-        return f"model-failed rc={code} len={len(summary)}"
+        return f"model-failed rc={code} len={len(summary)} transcript={len(payload)}b"
 
-    desc = next(
-        (l.strip() for l in summary.splitlines()
-         if l.strip() and not l.startswith("#") and not l.startswith("---")),
-        f"Session recap {day}",
-    )[:120]
-    ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def index(path: Path) -> None:
-        from . import storage as _S
-        from .migrate import import_file
-        conn = _S.connect(_S.default_db_path())
-        try:
-            _S.init_schema(conn)
-            import_file(conn, path)
-            conn.commit()
-        finally:
-            conn.close()
-
-    problem = _publish_note(outfile, basis,
-        "---\n"
-        f"name: {slug}\n"
-        f"description: {json.dumps(desc, ensure_ascii=False)}\n"
-        "metadata:\n"
-        "  type: note\n"
-        "  origin: derived\n"
-        f"  source_session: {session_id}\n"
-        f"  ended_at: {ended}\n"
-        f"  transcript_bytes: {basis}\n"
-        "---\n\n"
-        f"{summary}\n", index)
+    problem = publish(summary)
     if problem:
-        _log_line("session-recap", session_id[:8], problem)
         return problem
-    _log_line("session-recap", session_id[:8], f"wrote {outfile.name} ({len(summary)}b)")
+    _note(f"wrote {outfile.name} ({len(summary)}b)")
+    # the database took a note: any other session's left behind may go in now
+    _index_left_behind(None, limit=5)
     return ""
