@@ -1221,3 +1221,16 @@ def test_inject_does_not_wait_for_a_stdin_that_stays_open_and_silent(briefed):
         assert proc.wait(timeout=5) == 0
     finally:
         proc.kill()
+
+
+def test_an_error_that_ended_the_transaction_is_the_one_reported(home):
+    """SQLite rolls the whole transaction back by itself on some errors; the
+    nested block then asked for its savepoint and reported "no such
+    savepoint" in place of the error (macOS CI, 15.12.2026)."""
+    conn = _conn(home)
+    with pytest.raises(ValueError, match="the real one"):
+        with S.tx(conn):
+            with S.tx(conn):
+                conn.execute("ROLLBACK")
+                raise ValueError("the real one")
+    assert not conn.in_transaction

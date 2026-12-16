@@ -24,6 +24,7 @@ from fnmatch import fnmatchcase
 import io
 import json
 import math
+import itertools
 import os
 import re
 import shlex
@@ -416,12 +417,16 @@ _REASON_MAX = 200
 _event: dict[str, Any] | None = None
 
 
+_event_seq = itertools.count()
+
+
 def _event_begin(hook: str) -> dict[str, Any]:
     global _event
     try:
         ident = os.urandom(6).hex()
     except Exception:       # this runs before the hook's fail-open boundary
-        ident = f"{os.getpid():x}-{time.monotonic_ns():x}"
+        # the count: Windows' clock stands still for ~15 ms, two ids were one
+        ident = f"{os.getpid():x}-{time.monotonic_ns():x}-{next(_event_seq):x}"
     _event = {"id": ident, "hook": hook, "event": "", "session": "",
               "status": "", "reason": "", "detail": {}, "notes": [],
               "started": time.monotonic(), "once": threading.Lock()}
