@@ -171,8 +171,13 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
                    from_signal: bool) -> None:
     """Report the kill, then exit. The timer and the alarm fire together: the
     first one reports, and the other must not cut its line short."""
+    first = dying.acquire(blocking=False)
+    # The line is claimed before the child dies. Killed first, the child woke
+    # the hook, which wrote its own line ("model-failed rc=-9") while this
+    # thread was on its way to "watchdog after Ns", or was cut off writing it.
+    claimed = first and event["once"].acquire(blocking=False)
     _kill_children()    # the recap's `claude -p` does not outlive the hook
-    if not dying.acquire(blocking=False):
+    if not first:
         if from_signal:
             # The alarm must exit whatever the timer thread is doing: this is
             # the main thread, and if it went back to a regex that holds the
@@ -184,11 +189,15 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
     # The log is a file too, and a stuck file is what this guards against:
     # the exit does not wait for it longer than this.
     try:
-        writer = threading.Thread(
-            target=_event_end, daemon=True,
-            args=(event, STATUS_FAILED, f"watchdog after {limit}s"))
-        writer.start()
-        writer.join(0.5)
+        if claimed:
+            writer = threading.Thread(
+                target=_event_end, daemon=True,
+                args=(event, STATUS_FAILED, f"watchdog after {limit}s"),
+                kwargs={"claimed": True})
+            writer.start()
+            writer.join(0.5)
+        else:
+            time.sleep(0.5)     # the hook was ending by itself: its line, not cut short
     finally:
         os._exit(0)     # whatever became of the line
 
@@ -463,10 +472,11 @@ def _event_forget(event: dict[str, Any]) -> None:
 
 
 def _event_end(event: dict[str, Any], status: str | None = None,
-               reason: str | None = None) -> None:
+               reason: str | None = None, *, claimed: bool = False) -> None:
     """Write the invocation's one line. Whoever comes second writes nothing:
-    the watchdog and a normal return can both get here."""
-    if not event["once"].acquire(blocking=False):
+    the watchdog and a normal return can both get here. ``claimed``: the
+    caller already holds the line (the watchdog takes it before it kills)."""
+    if not claimed and not event["once"].acquire(blocking=False):
         return
     # Locals: the watchdog writes while the hook still runs, and the hook's
     # own `_outcome` must not turn the kill into an `ok`.

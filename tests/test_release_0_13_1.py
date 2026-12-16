@@ -1267,3 +1267,18 @@ def test_where_the_bug_bites_an_import_holds_the_lock_once_it_writes(home, tmp_p
 def test_doctor_names_its_sqlite(home):
     out = CliRunner().invoke(cli_main, ["--db", str(home / "memory.db"), "doctor"])
     assert json.loads(out.output)["sqlite"]["version"]
+
+
+def test_the_watchdog_claims_the_line_before_it_kills_the_child(home, monkeypatch):
+    """Killed first, the child woke the hook, and the hook's "model-failed
+    rc=-9" was the line, or no line was (macOS CI, 16.12.2026: 12 runs of 25)."""
+    import threading
+    event = H._event_begin("session-recap")
+    seen = []
+    monkeypatch.setattr(H, "_kill_children", lambda: seen.append(event["once"].locked()))
+    monkeypatch.setattr(H.os, "_exit", lambda code: seen.append("exit"))
+    H._watchdog_exit(event, 2, threading.Lock(), from_signal=False)
+    assert seen == [True, "exit"]
+    H._event_end(event)                                  # the hook, woken by the kill
+    (line,) = (home / "state" / "skillmem" / "hooks.log").read_text().splitlines()
+    assert json.loads(line)["reason"] == "watchdog after 2s"
