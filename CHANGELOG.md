@@ -22,6 +22,12 @@ since 0.13.0.
 - **A nested write reports the error that ended it**, not `no such
   savepoint`; and two hook events no longer share an id on Windows when the
   system has no entropy.
+- **A hook the watchdog ended always says so.** The watchdog killed the
+  recap's child and then went to write `watchdog after Ns`; the hook, woken
+  by the child's death, wrote `model-failed rc=-9` in its place, or ended the
+  process before any line was written. The line is written first now, for
+  half a second at most, and the child is killed after it. `hooks-status`
+  counted such runs as a failing model, or did not count them.
 - **A resumed session is not briefed twice.** SessionStart's `inject` and
   `session-history` read `source` from the hook's input and print nothing on
   `resume` (logged as `skip:resume`): the conversation being resumed already
