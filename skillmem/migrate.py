@@ -17,6 +17,8 @@ Some files have looser frontmatter; we fall back gracefully.
 
 from __future__ import annotations
 
+import contextlib
+import sys
 import os
 import time
 import re
@@ -316,8 +318,10 @@ def _source_session(meta: dict[str, Any]) -> str | None:
 
 def import_file(conn, path: Path, *, force: bool = True,
                 default_origin: str = "agent",
-                claimed: dict[str, tuple[Path, tuple]] | None = None) -> str:
-    """Import a single .md file. Returns 'inserted' | 'updated' | 'skipped'."""
+                claimed: dict[str, tuple[Path, tuple]] | None = None,
+                locked: bool = False) -> str:
+    """Import a single .md file. Returns 'inserted' | 'updated' | 'skipped'.
+    ``locked``: the caller's open transaction holds the write lock."""
     meta, body = parse_file(path)
     slug = _slug_from(meta, path)
     named_kind = _kind_from(meta, path)
@@ -349,7 +353,7 @@ def import_file(conn, path: Path, *, force: bool = True,
     # A file imported before and not edited since is the usual case (a memory
     # directory is imported again at every SessionEnd): nothing is written, so
     # the write lock is neither taken nor waited for.
-    if not conn.in_transaction and _storage.unchanged(conn, item, explicit):
+    if (locked or not conn.in_transaction) and _storage.unchanged(conn, item, explicit):
         if copy_of_another(_origin_from(conn, slug, meta, named_kind, kind, default_origin)):
             return "skipped"
         return "updated"
@@ -397,28 +401,45 @@ def import_dir(
     # write lock for as long as thousands of files took, and a recap indexing
     # its note beside it waited out its busy timeout (`index-failed
     # OperationalError`). by name, not glob: glob matched `Rule.MD` on Windows only (INV-11)
-    for path, refused in iter_notes(source, {".md"}, recursive=False):
-        if refused:
-            report.failed.append((path.name, refused))
-            continue
-        if skip_index and path.name.upper() == "MEMORY.MD":
-            report.skipped += 1
-            continue
-        try:
-            began, written = time.monotonic(), conn.total_changes
-            action = import_file(conn, path, default_origin=default_origin,
-                                 claimed=claimed)
-            if conn.total_changes != written:
-                # As long off the write lock as on it. Taken again at once, it
-                # starved a writer that polls for it (SQLite's busy handler
-                # sleeps up to 100 ms between tries) through a long import.
-                time.sleep(min(0.05, time.monotonic() - began))
-            if action == "inserted":
-                report.inserted += 1
-            elif action == "skipped":
+    # ... except where that corrupts: see _one_transaction. There the lock is
+    # held from the first file that wrote to the last one, as before 0.13.1.
+    one, holding = _one_transaction(), False
+    with contextlib.ExitStack() as held:
+        for path, refused in iter_notes(source, {".md"}, recursive=False):
+            if refused:
+                report.failed.append((path.name, refused))
+                continue
+            if skip_index and path.name.upper() == "MEMORY.MD":
                 report.skipped += 1
-            else:
-                report.updated += 1
-        except Exception as exc:  # noqa: BLE001 - report and continue
-            report.failed.append((path.name, repr(exc)))
+                continue
+            try:
+                began, written = time.monotonic(), conn.total_changes
+                action = import_file(conn, path, default_origin=default_origin,
+                                     claimed=claimed, locked=holding)
+                if conn.total_changes != written and one:
+                    if not holding and not conn.in_transaction:
+                        held.enter_context(_storage.tx(conn))
+                        holding = True
+                elif conn.total_changes != written:
+                    # As long off the write lock as on it. Taken again at once, it
+                    # starved a writer that polls for it (SQLite's busy handler
+                    # sleeps up to 100 ms between tries) through a long import.
+                    time.sleep(min(0.05, time.monotonic() - began))
+                if action == "inserted":
+                    report.inserted += 1
+                elif action == "skipped":
+                    report.skipped += 1
+                else:
+                    report.updated += 1
+            except Exception as exc:  # noqa: BLE001 - report and continue
+                report.failed.append((path.name, repr(exc)))
     return report
+
+
+def _one_transaction() -> bool:
+    """True on macOS with an SQLite that has the WAL-reset bug. There an import
+    writing beside another process got "database disk image is malformed" on
+    every try, and one database in 75 was left damaged (CI, 16.12.2026: SQLite
+    3.45.1, 3.49.1, 3.50.4; none in 15 tries with 3.54.1). Linux and Windows
+    with the same versions never showed it."""
+    return sys.platform == "darwin" and not _storage.wal_reset_fixed()

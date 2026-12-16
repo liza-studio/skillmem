@@ -212,6 +212,15 @@ def _env_int(name: str, default: int) -> int:
 
 import uuid as _uuid
 
+
+def wal_reset_fixed(version: tuple[int, ...] = sqlite3.sqlite_version_info) -> bool:
+    """False for an SQLite with the WAL-reset bug (3.7.0 to 3.51.2; fixed in
+    3.51.3, backported to 3.44.6 and 3.50.7): two connections that write or
+    checkpoint at one instant can corrupt the database
+    (https://sqlite.org/wal.html, section 11)."""
+    v = tuple(version[:3])
+    return v >= (3, 51, 3) or (3, 50, 7) <= v < (3, 51) or (3, 44, 6) <= v < (3, 45)
+
 # Embeddings asked for inside a transaction, by connection: computed after the
 # outermost COMMIT, so the model never runs under the write lock.
 _deferred_embeddings: dict[int, list[tuple[Any, ...]]] = {}

@@ -2293,6 +2293,7 @@ def doctor(ctx: click.Context) -> None:
         "lexical_reindex_pending": S.lexical_reindex_pending(conn),
         "briefing": _safe_report(_briefing_report, conn),
         "semantic": _semantic_report(),
+        "sqlite": _sqlite_report(),
     }
     click.echo(json.dumps(info, ensure_ascii=False, indent=2))
 
@@ -2333,6 +2334,17 @@ def _briefing_report(conn: Any) -> dict:
             + ". Pin the new one (`skillmem pin <new>`) if it must hold in every task.")
     if warnings:
         report["warning"] = " ".join(warnings)
+    return report
+
+
+def _sqlite_report() -> dict:
+    import sqlite3
+    report = {"version": sqlite3.sqlite_version, "status": "ok"}
+    if not S.wal_reset_fixed():
+        report["status"] = ("WARNING: this SQLite has the WAL-reset bug; sessions "
+                            "writing at one instant can corrupt the database")
+        report["hint"] = ("run skillmem on a Python built with SQLite 3.51.3 or later "
+                          "(https://sqlite.org/wal.html, section 11)")
     return report
 
 
