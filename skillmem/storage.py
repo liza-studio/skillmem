@@ -229,8 +229,14 @@ def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             yield conn
             conn.execute(f"RELEASE {sp}")
         except BaseException:
-            conn.execute(f"ROLLBACK TO {sp}")
-            conn.execute(f"RELEASE {sp}")
+            try:
+                conn.execute(f"ROLLBACK TO {sp}")
+                conn.execute(f"RELEASE {sp}")
+            except sqlite3.Error:
+                # SQLite ends the whole transaction by itself on some errors
+                # (corrupt, full, I/O): the savepoint went with it, and "no
+                # such savepoint" was reported in place of what went wrong
+                pass
             raise
         return
 
