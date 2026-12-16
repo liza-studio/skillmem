@@ -171,25 +171,23 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
                    from_signal: bool) -> None:
     """Report the kill, then exit. The timer and the alarm fire together: the
     first one reports, and the other must not cut its line short."""
-    first = dying.acquire(blocking=False)
-    # The line is claimed before the child dies. Killed first, the child woke
-    # the hook, which wrote its own line ("model-failed rc=-9") while this
-    # thread was on its way to "watchdog after Ns", or was cut off writing it.
-    claimed = first and event["once"].acquire(blocking=False)
-    _kill_children()    # the recap's `claude -p` does not outlive the hook
-    if not first:
+    if not dying.acquire(blocking=False):
         if from_signal:
             # The alarm must exit whatever the timer thread is doing: this is
             # the main thread, and if it went back to a regex that holds the
             # GIL the timer thread would never get to its own exit. Sleeping
             # lets it finish the line first.
+            _kill_children()
             time.sleep(0.6)
             os._exit(0)
         return          # the alarm's handler is exiting
-    # The log is a file too, and a stuck file is what this guards against:
-    # the exit does not wait for it longer than this.
+    # The line first, the child after it. Killed first, the child woke the
+    # hook: it wrote its own line ("model-failed rc=-9"), or returned and took
+    # the process down before this thread had written any (macOS CI,
+    # 16.12.2026). The log is a file too, and a stuck file is what this guards
+    # against: neither the kill nor the exit waits for it longer than this.
     try:
-        if claimed:
+        if event["once"].acquire(blocking=False):
             writer = threading.Thread(
                 target=_event_end, daemon=True,
                 args=(event, STATUS_FAILED, f"watchdog after {limit}s"),
@@ -199,7 +197,10 @@ def _watchdog_exit(event: dict[str, Any], limit: int, dying: Any,
         else:
             time.sleep(0.5)     # the hook was ending by itself: its line, not cut short
     finally:
-        os._exit(0)     # whatever became of the line
+        try:
+            _kill_children()    # the recap's `claude -p` does not outlive the hook
+        finally:
+            os._exit(0)     # whatever became of the line
 
 
 # The recap's `claude -p`, while it runs. It leads its own process group, so
