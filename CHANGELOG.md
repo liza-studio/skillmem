@@ -8,6 +8,20 @@ sessions out of the database. Everything from "Four fixes from a review of
 the whole 0.14 branch" down was already on this line of code, unreleased,
 since 0.13.0.
 
+- **An SQLite older than 3.51.3 can corrupt a database two processes write
+  at one instant.** This is SQLite's WAL-reset bug (3.7.0 to 3.51.2, fixed in
+  3.51.3, backported to 3.44.6 and 3.50.7:
+  https://sqlite.org/wal.html, section 11), not skillmem's, and every earlier
+  release ran on it too. On macOS it was met on every try: an import beside
+  another writer ended in `database disk image is malformed` with SQLite
+  3.45.1, 3.49.1 and 3.50.4, and never with 3.54.1. So on macOS with such an
+  SQLite an import holds the write lock from its first write to its last, as
+  0.13.0 did; everywhere else it takes the lock per file. `skillmem doctor`
+  now names the SQLite it runs on and warns of one with the bug: the cure is
+  a Python built with SQLite 3.51.3 or later.
+- **A nested write reports the error that ended it**, not `no such
+  savepoint`; and two hook events no longer share an id on Windows when the
+  system has no entropy.
 - **A resumed session is not briefed twice.** SessionStart's `inject` and
   `session-history` read `source` from the hook's input and print nothing on
   `resume` (logged as `skip:resume`): the conversation being resumed already
