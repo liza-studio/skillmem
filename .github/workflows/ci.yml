@@ -16,6 +16,8 @@ jobs:
     env:
       MEM_SEMANTIC: "0"
       PYTHONUTF8: "1"
+      # a hook that dies of a signal says where (macOS, 16.12.2026: rc=-11, no output)
+      PYTHONFAULTHANDLER: "1"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

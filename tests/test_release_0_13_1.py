@@ -1271,16 +1271,16 @@ def test_doctor_names_its_sqlite(home):
     assert json.loads(out.output)["sqlite"]["version"]
 
 
-def test_the_watchdog_claims_the_line_before_it_kills_the_child(home, monkeypatch):
+def test_the_watchdog_writes_its_line_before_it_kills_the_child(home, monkeypatch):
     """Killed first, the child woke the hook, and the hook's "model-failed
     rc=-9" was the line, or no line was (macOS CI, 16.12.2026: 12 runs of 25)."""
     import threading
+    log = home / "state" / "skillmem" / "hooks.log"
     event = H._event_begin("session-recap")
     seen = []
-    monkeypatch.setattr(H, "_kill_children", lambda: seen.append(event["once"].locked()))
+    monkeypatch.setattr(H, "_kill_children", lambda: seen.append(log.read_text()))
     monkeypatch.setattr(H.os, "_exit", lambda code: seen.append("exit"))
     H._watchdog_exit(event, 2, threading.Lock(), from_signal=False)
-    assert seen == [True, "exit"]
-    H._event_end(event)                                  # the hook, woken by the kill
-    (line,) = (home / "state" / "skillmem" / "hooks.log").read_text().splitlines()
-    assert json.loads(line)["reason"] == "watchdog after 2s"
+    assert len(seen) == 2 and "watchdog after 2s" in seen[0] and seen[1] == "exit"
+    H._event_end(event)                                  # the hook, had it gone on
+    assert len(log.read_text().splitlines()) == 1
