@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from skillmem import cli, storage as S
 
-SESSION = "554fbbd5-2a8a-42be-998b-a34f2ed4f01b"
+SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e"
 OTHER = "0c1d2e3f-0000-4000-8000-aaaaaaaaaaaa"
 
 
