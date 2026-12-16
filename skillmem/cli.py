@@ -2116,8 +2116,20 @@ def doctor(ctx: click.Context) -> None:
         **S.stats(conn),
         "lexical_reindex_pending": S.lexical_reindex_pending(conn),
         "semantic": _semantic_report(),
+        "sqlite": _sqlite_report(),
     }
     click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+def _sqlite_report() -> dict:
+    import sqlite3
+    report = {"version": sqlite3.sqlite_version, "status": "ok"}
+    if not S.wal_reset_fixed():
+        report["status"] = ("WARNING: this SQLite has the WAL-reset bug; sessions "
+                            "writing at one instant can corrupt the database")
+        report["hint"] = ("run skillmem on a Python built with SQLite 3.51.3 or later "
+                          "(https://sqlite.org/wal.html, section 11)")
+    return report
 
 
 def _semantic_report() -> dict:

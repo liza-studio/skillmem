@@ -539,12 +539,13 @@ def test_the_models_time_is_counted_from_the_hooks_limit_not_35_seconds(recap_en
     calls = _fake_model(monkeypatch, "## DONE\n" + "x" * 150)
     _hook(recap_env, "session-recap", hook_event_name="Stop")
     stop = H.RECAP_HOOK_LIMIT["Stop"] - H.RECAP_WATCHDOG_MARGIN - H.RECAP_RESERVE
-    assert stop == 75 and min(H.RECAP_TIMEOUT, stop) - 2 <= calls[0]["timeout"] <= stop
+    near = stop + 1e-6          # Windows: a clock that had not moved gave 75.00000000000023
+    assert stop == 75 and min(H.RECAP_TIMEOUT, stop) - 2 <= calls[0]["timeout"] <= near
     assert calls[0]["timeout"] > 35
     monkeypatch.setattr(H, "RECAP_TIMEOUT", 600)        # the hook's limit holds it, nothing else
     recap_env["session_id"] = "eeee5555-ffff-0000-1111-222233334444"
     _hook(recap_env, "session-recap", hook_event_name="Stop")
-    assert stop - 2 <= calls[1]["timeout"] <= stop
+    assert stop - 2 <= calls[1]["timeout"] <= near
 
 
 # --------------------------------------------------------------------------- #
@@ -725,6 +726,8 @@ def test_importing_a_directory_again_writes_nothing(home, tmp_path):
     assert conn.total_changes > written
 
 
+@pytest.mark.skipif(MG._one_transaction(), reason="macOS with an SQLite that has the "
+                    "WAL-reset bug: the import holds the lock there, see migrate._one_transaction")
 def test_an_import_does_not_hold_the_write_lock_for_the_whole_directory(home, tmp_path):
     """Two processes on one database: a directory being imported, and a
     recap's note being indexed with little patience. Before, the import was
@@ -1232,3 +1235,35 @@ def test_an_error_that_ended_the_transaction_is_the_one_reported(home):
                 conn.execute("ROLLBACK")
                 raise ValueError("the real one")
     assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("version, fixed", [
+    ((3, 45, 1), False), ((3, 49, 1), False), ((3, 50, 4), False), ((3, 51, 2), False),
+    ((3, 44, 6), True), ((3, 50, 7), True), ((3, 51, 3), True), ((3, 54, 1), True), ((4, 0, 0), True),
+])
+def test_which_sqlite_has_the_wal_reset_bug(version, fixed):
+    assert S.wal_reset_fixed(version) is fixed
+
+
+def test_where_the_bug_bites_an_import_holds_the_lock_once_it_writes(home, tmp_path, monkeypatch):
+    conn = _conn(home)
+    source = _memory_dir(tmp_path / "memory", 6)
+    monkeypatch.setattr(MG, "_one_transaction", lambda: True)
+    monkeypatch.setattr(MG.time, "sleep", lambda s: pytest.fail("let the lock go"))
+    held = []
+    real = MG.import_file
+    monkeypatch.setattr(MG, "import_file", lambda c, p, **kw: (held.append(c.in_transaction), real(c, p, **kw))[1])
+    first = MG.import_dir(conn, source)
+    assert (first.inserted, first.updated, first.failed) == (6, 0, [])
+    assert held == [False] + [True] * 5 and not conn.in_transaction
+    other = S.connect(home / "memory.db")
+    assert other.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 6
+    held.clear()
+    written = conn.total_changes
+    again = MG.import_dir(conn, source)                 # nothing to write: no lock at all
+    assert (again.updated, conn.total_changes, held) == (6, written, [False] * 6)
+
+
+def test_doctor_names_its_sqlite(home):
+    out = CliRunner().invoke(cli_main, ["--db", str(home / "memory.db"), "doctor"])
+    assert json.loads(out.output)["sqlite"]["version"]
