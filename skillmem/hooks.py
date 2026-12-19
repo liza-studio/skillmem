@@ -2139,6 +2139,15 @@ def _memory_dir_for(data: dict[str, Any]) -> Path | None:
         cand = p.parent / "memory"
         if cand.is_dir():
             return cand
+    # another agent in the same folder (Codex): its transcript lives elsewhere,
+    # the notes are where Claude Code's sessions of this project left them
+    if data.get("cwd"):
+        try:
+            cand = claude_project_dir(Path(str(data["cwd"]))) / "memory"
+            if cand.is_dir():
+                return cand
+        except OSError:
+            pass
     return None
 
 
@@ -2321,12 +2330,15 @@ RECAP_FINAL_MIN_CALL = 20
 RECAP_RESERVE = 15
 
 
-def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
+def claude_project_dir(cwd: Path | None = None) -> Path:
     """Claude Code names a project dir after the path, with separators as dashes."""
     here = (cwd or Path.cwd()).resolve()
     # every non-alphanumeric character is "-" (/Users/x/.claude → -Users-x--claude)
-    slug = re.sub(r"[^A-Za-z0-9]", "-", str(here))
-    d = Path.home() / ".claude" / "projects" / slug
+    return Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(here))
+
+
+def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
+    d = claude_project_dir(cwd)
     try:
         files = _matching_files(d, "*.jsonl")
     except OSError:
