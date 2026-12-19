@@ -108,7 +108,7 @@ Or from a checkout:
 uv venv && uv pip install -e '.[semantic]'
 source .venv/bin/activate       # or prefix the commands below with `uv run`
 skillmem init --claude-code     # wires MCP server + hooks into Claude Code
-skillmem init --codex           # wires the MCP server into the Codex CLI
+skillmem init --codex           # wires MCP server + hooks into the Codex CLI
 skillmem init --all-agents      # ...or all six at once (see below)
 skillmem doctor                 # health check: DB, schema, semantic status
 ```
@@ -120,7 +120,7 @@ Flags combine in one run — the agents then share one database.
 | Flag | Agent | Config it writes |
 |---|---|---|
 | `--claude-code` | Claude Code | `~/.claude.json` + hooks in `~/.claude/settings.json` |
-| `--codex` | Codex CLI | `~/.codex/config.toml` |
+| `--codex` | Codex CLI | `~/.codex/config.toml` + hooks in `~/.codex/hooks.json` |
 | `--cursor` | Cursor | `~/.cursor/mcp.json` |
 | `--windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
 | `--gemini` | Gemini CLI | `~/.gemini/settings.json` |
@@ -147,6 +147,19 @@ database whichever way skillmem was installed.
 The file is appended to, never rewritten: your own settings and comments stay where you put
 them, the result is parsed before it is written, and invalid TOML is refused rather than
 overwritten. `skillmem uninstall` removes the table again and leaves the rest of the file intact.
+
+It also writes the memory's hooks to `~/.codex/hooks.json`, beside any of your own: the
+briefing and the last sessions' recaps at session start, recall on every prompt and before a
+shell command, and a recap when a turn ends. Codex runs a new hook only after you have
+reviewed it: open `codex`, type `/hooks` and trust the skillmem ones. `--hooks minimal` writes
+none.
+
+The recaps are what lets one agent pick up where the other stopped. A Codex session's recap
+is put together from its rollout file with no model, and is written where Claude Code keeps
+the notes of that folder; Codex in turn is shown the recaps Claude Code left there. So when
+one agent is out of quota, the other starts with what was asked, what was changed and how it
+ended. The rollout format is Codex's own and not a stable interface: if it changes, the recap
+of a Codex session is skipped and everything else keeps working.
 
 Codex reads `AGENTS.md` for project rules; if you keep yours in `CLAUDE.md`, point Codex at it
 with `project_doc_fallback_filenames = ["CLAUDE.md"]` in the same config file — then both agents
