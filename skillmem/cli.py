@@ -1505,15 +1505,17 @@ def _patch_settings_hook(
 
 
 
-# Codex runs hooks of the same shape from ~/.codex/hooks.json. Only the hooks
-# that read memory go there: the recap ones summarise a Claude Code transcript
-# with `claude -p`, and test-witness reads Claude Code's tool output.
-CODEX_HOOKS: tuple[tuple[str, list[str], str | None], ...] = (
-    ("SessionStart", ["inject", "--types", "user,feedback", "--budget", "2000"], None),
-    ("SessionStart", ["hook", "rules-index"], None),
-    ("SessionStart", ["hook", "session-history"], None),
-    ("UserPromptSubmit", ["hook", "auto-recall"], None),
-    ("PreToolUse", ["hook", "tool-recall"], "Bash"),
+# Codex runs hooks of the same shape from ~/.codex/hooks.json: the ones that
+# read memory, and Stop's recap, which is put together without a model. Not
+# SessionEnd's (Codex gives it 3s, and that recap is `claude -p`), and not
+# test-witness, which reads Claude Code's tool output.
+CODEX_HOOKS: tuple[tuple[str, list[str], str | None, int], ...] = (
+    ("SessionStart", ["inject", "--types", "user,feedback", "--budget", "2000"], None, 10),
+    ("SessionStart", ["hook", "rules-index"], None, 10),
+    ("SessionStart", ["hook", "session-history"], None, 10),
+    ("UserPromptSubmit", ["hook", "auto-recall"], None, 10),
+    ("PreToolUse", ["hook", "tool-recall"], "Bash", 10),
+    ("Stop", ["hook", "session-recap"], None, RECAP_HOOK_LIMIT["Stop"]),
 )
 # Codex replaces a hook's context above ~2500 tokens with a preview and a file
 # path unless the handler asks for more; a briefing in Cyrillic is above it
@@ -1521,9 +1523,12 @@ CODEX_CONTEXT_LIMIT = 6000
 
 
 def _patch_codex_hooks(hooks_json: Path, binary: Path, db: str | None) -> list[dict[str, Any]]:
-    return [_patch_settings_hook(hooks_json, binary, event=event, args=args, matcher=matcher,
-                                 db=db, extra={"additionalContextLimit": CODEX_CONTEXT_LIMIT})
-            for event, args, matcher in CODEX_HOOKS]
+    return [_patch_settings_hook(
+                hooks_json, binary, event=event, args=args, matcher=matcher, timeout=timeout,
+                db=db,
+                # Stop adds no context, and Codex warns about the key there
+                extra=None if event == "Stop" else {"additionalContextLimit": CODEX_CONTEXT_LIMIT})
+            for event, args, matcher, timeout in CODEX_HOOKS]
 
 
 def _skillmem_argv(cmd: str) -> list[str] | None:

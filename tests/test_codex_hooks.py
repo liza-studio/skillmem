@@ -17,6 +17,7 @@ from skillmem import storage as S
 from skillmem.cli import main as cli_main
 
 BIN = Path("/v/bin/skillmem")
+EVENTS = {"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
 CODEX = {"session_id": "thr_codex_1", "transcript_path": None, "model": "gpt-x",
          "permission_mode": "default", "turn_id": "turn_1"}
 
@@ -59,13 +60,14 @@ def test_codex_gets_the_reading_hooks_once(tmp_path: Path):
     hooks_json = tmp_path / "hooks.json"
     assert all(r["changed"] for r in _cli._patch_codex_hooks(hooks_json, BIN, None))
     data = json.loads(hooks_json.read_text(encoding="utf-8"))
-    assert set(data["hooks"]) == {"SessionStart", "UserPromptSubmit", "PreToolUse"}
+    # SessionEnd's recap is `claude -p`, and Codex gives that event 3 seconds
+    assert set(data["hooks"]) == EVENTS
     assert [g.get("matcher") for g in data["hooks"]["PreToolUse"]] == ["Bash"]
-    for _event, h in _handlers(hooks_json):
+    for event, h in _handlers(hooks_json):
         assert h["type"] == "command"
-        assert h["additionalContextLimit"] == _cli.CODEX_CONTEXT_LIMIT
-    # nothing that summarises a Claude Code transcript with `claude -p`
-    assert "session-recap" not in hooks_json.read_text(encoding="utf-8")
+        # where a hook adds no context Codex warns about the key
+        assert h.get("additionalContextLimit") == (
+            None if event == "Stop" else _cli.CODEX_CONTEXT_LIMIT)
     assert not any(r["changed"] for r in _cli._patch_codex_hooks(hooks_json, BIN, None))
     assert json.loads(hooks_json.read_text(encoding="utf-8")) == data
 
@@ -86,7 +88,7 @@ def test_init_codex_writes_hooks_and_uninstall_removes_them(fakehome: Path):
     assert result.exit_code == 0, result.output
     assert "/hooks" in result.output                    # Codex wants them reviewed
     hooks_json = fakehome / ".codex" / "hooks.json"
-    assert {e for e, _ in _handlers(hooks_json)} == {"SessionStart", "UserPromptSubmit", "PreToolUse"}
+    assert {e for e, _ in _handlers(hooks_json)} == EVENTS
     result = runner.invoke(cli_main, ["uninstall", "--keep-db"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     assert _handlers(hooks_json) == []
@@ -146,3 +148,88 @@ def test_codex_is_told_where_claude_left_off(db: Path, fakehome: Path, tmp_path:
     assert _run(db, ["hook", "session-history"], {
         **CODEX, "cwd": str(tmp_path), "hook_event_name": "SessionStart",
         "source": "startup"}).strip() == ""
+
+
+# --------------------------------------------------------------------------- #
+# Codex → Claude Code: what a Codex session did is left where the project's
+# notes are, put together from its rollout with no model
+# --------------------------------------------------------------------------- #
+
+def _item(payload: dict) -> str:
+    return json.dumps({"timestamp": "2026-12-19T10:00:00Z", "type": "response_item",
+                       "payload": payload}, ensure_ascii=False)
+
+
+def _rollout(path: Path, cwd: Path) -> None:
+    def said(role: str, *texts: str, **more) -> str:
+        kind = "input_text" if role == "user" else "output_text"
+        return _item({"type": "message", "role": role, **more,
+                      "content": [{"type": kind, "text": t} for t in texts]})
+
+    lines = [
+        json.dumps({"type": "session_meta", "payload": {"id": "thr", "cwd": str(cwd)}}),
+        said("developer", "You are Codex."),
+        said("user", "<environment_context>\n  <cwd>/x</cwd>\n</environment_context>",
+             "почини падение теста импорта на macOS"),
+        said("assistant", "Смотрю тест.", phase="commentary"),
+        _item({"type": "custom_tool_call", "name": "exec", "input": "await tools.shell('pytest')"}),
+        _item({"type": "custom_tool_call_output", "call_id": "c1", "output": "1 failed"}),
+        _item({"type": "custom_tool_call", "name": "apply_patch",
+               "input": "*** Begin Patch\n*** Update File: skillmem/migrate.py\n@@\n-a\n+b\n*** End Patch"}),
+        _item({"type": "function_call", "name": "exec", "arguments": "{}"}),
+        _item({"type": "reasoning", "summary": [], "encrypted_content": "zzz"}),
+        said("assistant", "Импорт теперь держит блокировку целиком, тест проходит.",
+             phase="final_answer"),
+    ]
+    lines += [json.dumps({"type": "event_msg", "payload": {"type": "token_count"}})] * 15
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_what_a_codex_session_did_is_left_for_the_next_agent(db: Path, fakehome: Path,
+                                                            tmp_path: Path, monkeypatch):
+    from skillmem import hooks as H
+
+    monkeypatch.setenv("SKILLMEM_DB", str(db))
+    monkeypatch.delenv("SKILLMEM_NO_RECAP", raising=False)
+    monkeypatch.delenv("SKILLMEM_RECAP_STOP_MODEL", raising=False)
+    monkeypatch.setattr(H.shutil, "which", lambda *_: None)      # no `claude` on this machine
+    work = tmp_path / "work"
+    work.mkdir()
+    rollout = tmp_path / "codex" / "sessions" / "rollout-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    _rollout(rollout, work)
+    stop = {**CODEX, "session_id": "0199aaaa-bbbb-cccc-dddd-eeeeffff0000", "cwd": str(work),
+            "transcript_path": str(rollout), "hook_event_name": "Stop",
+            "stop_hook_active": False, "last_assistant_message": "…"}
+    # Codex takes nothing or JSON from a Stop hook: plain text is an error there
+    assert _run(db, ["hook", "session-recap"], stop).strip() == ""
+    log = (tmp_path / "hooks.log").read_text(encoding="utf-8")
+    notes = list((H.claude_project_dir(work) / "memory").glob("session-*.md"))
+    assert len(notes) == 1, log
+    note = notes[0].read_text(encoding="utf-8")
+    assert "recap: mechanical" in note and ", Codex" in note
+    assert "почини падение теста импорта на macOS" in note
+    assert "тест проходит" in note                       # the answer, not the progress note
+    assert "skillmem/migrate.py" in note and "exec ×2" in note
+    for plumbing in ("environment_context", "You are Codex", "Смотрю тест", "zzz", "1 failed"):
+        assert plumbing not in note
+    assert not list(rollout.parent.glob("memory/*"))     # nothing next to Codex's own files
+    assert S.get(S.connect(db), notes[0].stem) is not None, log
+
+    # the next Claude Code session of that folder is told
+    claude = {"session_id": "claude-1", "hook_event_name": "SessionStart", "source": "startup",
+              "transcript_path": str(H.claude_project_dir(work) / "abc.jsonl")}
+    shown = json.loads(_run(db, ["hook", "session-history"], claude))
+    assert "тест проходит" in shown["hookSpecificOutput"]["additionalContext"]
+
+
+def test_a_claude_transcript_is_read_as_before(tmp_path: Path):
+    from skillmem import hooks as H
+
+    rec = {"type": "user", "message": {"content": "сделай отчёт за ноябрь по кассе"}}
+    assert H._as_claude(rec) is rec
+    assert H._as_claude({"type": "response_item", "payload": {"type": "reasoning"}}) is None
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert H._codex_cwd(transcript) is None
+    assert "отчёт за ноябрь" in H._mechanical_note(transcript)
