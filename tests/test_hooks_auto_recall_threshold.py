@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
 from click.testing import CliRunner
+
+np = pytest.importorskip("numpy")       # the semantic extra: its own CI job has it
 
 from skillmem import embed, storage as S
 from skillmem.cli import main as cli_main
