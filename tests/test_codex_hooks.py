@@ -233,3 +233,63 @@ def test_a_claude_transcript_is_read_as_before(tmp_path: Path):
     transcript.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
     assert H._codex_cwd(transcript) is None
     assert "отчёт за ноябрь" in H._mechanical_note(transcript)
+
+
+# --------------------------------------------------------------------------- #
+# Gemini CLI: ~/.gemini/settings.json, its event names, milliseconds
+# (github.com/google-gemini/gemini-cli docs/hooks/reference.md)
+# --------------------------------------------------------------------------- #
+
+GEMINI = {"session_id": "gem-1", "transcript_path": "/nowhere/session.json",
+          "timestamp": "2026-12-21T10:00:00Z"}
+
+
+def test_init_gemini_writes_hooks_beside_the_mcp_entry_and_uninstall_removes_them(fakehome: Path):
+    settings = fakehome / ".gemini" / "settings.json"
+    settings.parent.mkdir()
+    own = {"name": "mine", "type": "command", "command": "~/.gemini/hooks/mine.sh"}
+    settings.write_text(json.dumps({"theme": "dark", "hooks": {"BeforeTool": [{"hooks": [own]}]}}),
+                        encoding="utf-8")
+    runner = CliRunner()
+    result = runner.invoke(cli_main, ["init", "--gemini"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert "skillmem" in data["mcpServers"] and data["theme"] == "dark"
+    ours = [(e, h) for e, h in _handlers(settings) if h != own]
+    assert [e for e, _ in ours] == ["SessionStart", "SessionStart", "BeforeAgent"]
+    assert all(h["timeout"] == 10_000 for _, h in ours)          # milliseconds there
+    result = runner.invoke(cli_main, ["uninstall", "--keep-db"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert _handlers(settings) == [("BeforeTool", own)]
+
+
+def test_init_gemini_without_hooks_writes_none(fakehome: Path):
+    result = CliRunner().invoke(cli_main, ["init", "--gemini", "--hooks", "minimal"],
+                                catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert "hooks" not in json.loads(
+        (fakehome / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+
+
+def test_a_gemini_prompt_is_answered_by_the_name_gemini_gave_the_event(db: Path):
+    out = _run(db, ["hook", "auto-recall"], {
+        **GEMINI, "cwd": "/work", "hook_event_name": "BeforeAgent",
+        "prompt": "как правильно задеплоить хотфикс и рестартовать бота на проде"})
+    spec = json.loads(out)["hookSpecificOutput"]       # JSON and nothing else on stdout
+    assert spec["hookEventName"] == "BeforeAgent"
+    assert "deploy_gated" in spec["additionalContext"]
+
+
+def test_gemini_is_told_where_the_other_agents_left_off(db: Path, fakehome: Path, tmp_path: Path):
+    from skillmem import hooks as H
+
+    work = tmp_path / "work"
+    work.mkdir()
+    mem = H.claude_project_dir(work) / "memory"
+    mem.mkdir(parents=True)
+    (mem / "session-2026-12-18-1200-aaaa.md").write_text(
+        "---\nname: x\ndescription: \"y\"\n---\n\n## DONE\nПеренесли хуки на Codex\n",
+        encoding="utf-8")
+    out = _run(db, ["hook", "session-history"], {
+        **GEMINI, "cwd": str(work), "hook_event_name": "SessionStart", "source": "startup"})
+    assert "Перенесли хуки на Codex" in json.loads(out)["hookSpecificOutput"]["additionalContext"]

@@ -123,7 +123,7 @@ Flags combine in one run — the agents then share one database.
 | `--codex` | Codex CLI | `~/.codex/config.toml` + hooks in `~/.codex/hooks.json` |
 | `--cursor` | Cursor | `~/.cursor/mcp.json` |
 | `--windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
-| `--gemini` | Gemini CLI | `~/.gemini/settings.json` |
+| `--gemini` | Gemini CLI | `~/.gemini/settings.json`, hooks in the same file |
 | `--opencode` | opencode | `~/.config/opencode/opencode.json` |
 
 Every entry is idempotent and backed up before it is touched; a config that
@@ -160,6 +160,10 @@ the notes of that folder; Codex in turn is shown the recaps Claude Code left the
 one agent is out of quota, the other starts with what was asked, what was changed and how it
 ended. The rollout format is Codex's own and not a stable interface: if it changes, the recap
 of a Codex session is skipped and everything else keeps working.
+
+Gemini CLI gets the reading half: the rules by title and the last sessions' recaps at
+session start, and recall on every prompt. Its `BeforeTool` event takes no added context,
+and a Gemini session leaves no recap of its own yet.
 
 Codex reads `AGENTS.md` for project rules; if you keep yours in `CLAUDE.md`, point Codex at it
 with `project_doc_fallback_filenames = ["CLAUDE.md"]` in the same config file — then both agents

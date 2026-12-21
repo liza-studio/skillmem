@@ -354,6 +354,8 @@ def read_input_if_any(wait: float = 0.5) -> dict[str, Any]:
 
 
 def _emit(event: str, context: str) -> None:
+    if (_event or {}).get("event") == "BeforeAgent":
+        event = "BeforeAgent"       # Gemini CLI's name for the prompt event
     print(json.dumps(
         {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}},
         ensure_ascii=False,

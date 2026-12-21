@@ -1531,6 +1531,24 @@ def _patch_codex_hooks(hooks_json: Path, binary: Path, db: str | None) -> list[d
             for event, args, matcher, timeout in CODEX_HOOKS]
 
 
+# Gemini CLI: the same shape in ~/.gemini/settings.json, its own event names,
+# milliseconds. BeforeTool takes no added context and `inject` prints plain
+# text, which Gemini shows to the user instead of the model: neither is wired.
+# ponytail: no recap of a Gemini session (its transcript is another format);
+# add a reader beside _as_claude when a handoff from Gemini is wanted.
+GEMINI_HOOKS: tuple[tuple[str, list[str]], ...] = (
+    ("SessionStart", ["hook", "rules-index"]),
+    ("SessionStart", ["hook", "session-history"]),
+    ("BeforeAgent", ["hook", "auto-recall"]),
+)
+
+
+def _patch_gemini_hooks(settings_json: Path, binary: Path, db: str | None) -> list[dict[str, Any]]:
+    return [_patch_settings_hook(settings_json, binary, event=event, args=args,
+                                 timeout=10_000, db=db)
+            for event, args in GEMINI_HOOKS]
+
+
 def _skillmem_argv(cmd: str) -> list[str] | None:
     """argv of a hook command if its BINARY is skillmem, else None: parsed
     as it was written and matched by name, so a hook that merely mentions
@@ -1783,6 +1801,9 @@ def init(
             report[f"{agent}_config"] = _patch_mcp_servers_json(
                 _agent_config_path(MCP_JSON_AGENTS[agent][0]), _mcp_bin(mcp_binary),
                 agent=agent, db_env=db_override)
+    if gemini and hooks_mode == "full":
+        report["gemini_hooks"] = _patch_gemini_hooks(
+            _agent_config_path(MCP_JSON_AGENTS["gemini"][0]), _venv_script("skillmem"), db_override)
 
     if opencode:
         report["opencode_config"] = _patch_opencode_json(
@@ -1875,6 +1896,9 @@ def uninstall(ctx: click.Context, claude_code: bool, codex: bool,
             if r.get("changed"):
                 report["removed"].append(
                     f"mcpServers.skillmem from {label} (backup: {r['backup']})")
+        r = _unpatch_settings(_agent_config_path(MCP_JSON_AGENTS["gemini"][0]))
+        if r["changed"]:
+            report["removed"].append(f"Gemini CLI hooks pointing to skillmem (backup: {r['backup']})")
         r = _unpatch_opencode_json(_agent_config_path(OPENCODE_CONFIG))
         if r.get("changed"):
             report["removed"].append(

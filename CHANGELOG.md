@@ -12,6 +12,9 @@
   session's recap is put together from its rollout with no model and is
   written to the notes of the folder it ran in, where Claude Code's recaps
   are; each agent is shown them at session start.
+- **`init --gemini` writes the reading hooks for Gemini CLI** into
+  `~/.gemini/settings.json`: the rules and the last recaps at session start,
+  recall on a prompt. A Gemini session leaves no recap of its own yet.
 
 ## 0.13.1
 
