@@ -2657,8 +2657,10 @@ def _as_claude(rec: Any) -> Any:
         texts = [c["text"] for c in content
                  if isinstance(c, dict) and isinstance(c.get("text"), str)]
         if p["role"] == "user":
-            # what Codex wraps in a tag is its own plumbing, not a request
-            texts = [t for t in texts if not t.lstrip().startswith("<")]
+            # what Codex wraps in a tag is its own plumbing, not a request;
+            # nor is the AGENTS.md it hands the model as a user message
+            texts = [t for t in texts
+                     if not t.lstrip().startswith(("<", "# AGENTS.md instructions"))]
         elif p.get("phase") == "commentary":
             return None             # progress notes between tool calls, not the answer
         return {"type": p["role"],

@@ -169,6 +169,7 @@ def _rollout(path: Path, cwd: Path) -> None:
     lines = [
         json.dumps({"type": "session_meta", "payload": {"id": "thr", "cwd": str(cwd)}}),
         said("developer", "You are Codex."),
+        said("user", "# AGENTS.md instructions for /x\n\n<INSTRUCTIONS>\nНе трогать прод.\n</INSTRUCTIONS>"),
         said("user", "<environment_context>\n  <cwd>/x</cwd>\n</environment_context>",
              "почини падение теста импорта на macOS"),
         said("assistant", "Смотрю тест.", phase="commentary"),
@@ -211,7 +212,7 @@ def test_what_a_codex_session_did_is_left_for_the_next_agent(db: Path, fakehome:
     assert "почини падение теста импорта на macOS" in note
     assert "тест проходит" in note                       # the answer, not the progress note
     assert "skillmem/migrate.py" in note and "exec ×2" in note
-    for plumbing in ("environment_context", "You are Codex", "Смотрю тест", "zzz", "1 failed"):
+    for plumbing in ("environment_context", "You are Codex", "AGENTS.md", "Смотрю тест", "zzz", "1 failed"):
         assert plumbing not in note
     assert not list(rollout.parent.glob("memory/*"))     # nothing next to Codex's own files
     assert S.get(S.connect(db), notes[0].stem) is not None, log
