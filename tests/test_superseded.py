@@ -904,7 +904,7 @@ def test_a_replaced_record_is_still_found_by_meaning_among_many_weak_neighbours(
     """The floor on the cosine is asked before the pool is cut: fifty records
     under it, put ahead of the one replaced record that matched, filled the
     pool, were dropped, and the search came back empty."""
-    import numpy as np
+    np = pytest.importorskip("numpy")   # the semantic extra
     from skillmem import embed
 
     def fake(text):
