@@ -354,6 +354,8 @@ def read_input_if_any(wait: float = 0.5) -> dict[str, Any]:
 
 
 def _emit(event: str, context: str) -> None:
+    if (_event or {}).get("event") == "BeforeAgent":
+        event = "BeforeAgent"       # Gemini CLI's name for the prompt event
     print(json.dumps(
         {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}},
         ensure_ascii=False,
@@ -2139,6 +2141,15 @@ def _memory_dir_for(data: dict[str, Any]) -> Path | None:
         cand = p.parent / "memory"
         if cand.is_dir():
             return cand
+    # another agent in the same folder (Codex): its transcript lives elsewhere,
+    # the notes are where Claude Code's sessions of this project left them
+    if data.get("cwd"):
+        try:
+            cand = claude_project_dir(Path(str(data["cwd"]))) / "memory"
+            if cand.is_dir():
+                return cand
+        except OSError:
+            pass
     return None
 
 
@@ -2321,12 +2332,15 @@ RECAP_FINAL_MIN_CALL = 20
 RECAP_RESERVE = 15
 
 
-def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
+def claude_project_dir(cwd: Path | None = None) -> Path:
     """Claude Code names a project dir after the path, with separators as dashes."""
     here = (cwd or Path.cwd()).resolve()
     # every non-alphanumeric character is "-" (/Users/x/.claude → -Users-x--claude)
-    slug = re.sub(r"[^A-Za-z0-9]", "-", str(here))
-    d = Path.home() / ".claude" / "projects" / slug
+    return Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(here))
+
+
+def newest_transcript_for_cwd(cwd: Path | None = None) -> Path | None:
+    d = claude_project_dir(cwd)
     try:
         files = _matching_files(d, "*.jsonl")
     except OSError:
@@ -2625,13 +2639,62 @@ _SYNTHETIC_TURN_PREFIXES = ("<task-notification>", "<local-command", "<command-"
                             "<system-reminder>")
 
 
+_CODEX_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
+
+
+def _as_claude(rec: Any) -> Any:
+    """A line of a Codex rollout as the Claude Code record the recap reads;
+    any other line as it is. Codex does not promise its transcript's format:
+    a line this does not know is a line the recap leaves out."""
+    if not isinstance(rec, dict) or rec.get("type") != "response_item":
+        return rec
+    p = rec.get("payload")
+    if not isinstance(p, dict):
+        return None
+    kind = p.get("type")
+    if kind == "message" and p.get("role") in ("user", "assistant"):
+        content = p.get("content") if isinstance(p.get("content"), list) else []
+        texts = [c["text"] for c in content
+                 if isinstance(c, dict) and isinstance(c.get("text"), str)]
+        if p["role"] == "user":
+            # what Codex wraps in a tag is its own plumbing, not a request;
+            # nor is the AGENTS.md it hands the model as a user message
+            texts = [t for t in texts
+                     if not t.lstrip().startswith(("<", "# AGENTS.md instructions"))]
+        elif p.get("phase") == "commentary":
+            return None             # progress notes between tool calls, not the answer
+        return {"type": p["role"],
+                "message": {"content": [{"type": "text", "text": t} for t in texts]}}
+    if kind in ("custom_tool_call", "function_call") and isinstance(p.get("name"), str):
+        blocks: list[dict[str, Any]] = [{"type": "tool_use", "name": p["name"], "input": {}}]
+        if isinstance(p.get("input"), str):     # apply_patch names the files it changes
+            blocks += [{"type": "tool_use", "name": "Edit", "input": {"file_path": f.strip()}}
+                       for f in _CODEX_PATCH_FILE.findall(p["input"])]
+        return {"type": "assistant", "message": {"content": blocks}}
+    return None
+
+
+def _codex_cwd(transcript: Path) -> str | None:
+    """The folder a Codex rollout says its session runs in ("" when it does
+    not say); None for a transcript that is not one."""
+    try:
+        with transcript.open(encoding="utf-8", errors="replace") as fh:
+            first = json.loads(fh.readline())
+    except Exception:
+        return None
+    if not isinstance(first, dict) or first.get("type") != "session_meta":
+        return None
+    p = first.get("payload")
+    return str(p.get("cwd") or "") if isinstance(p, dict) else ""
+
+
 def _filter_transcript(path: Path) -> str:
     """Keep only user/assistant text; skip tool_use/tool_result/thinking."""
     out: list[str] = []
     with path.open(encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
-                rec = json.loads(line)
+                rec = _as_claude(json.loads(line))
             except Exception:
                 continue
             if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
@@ -2682,7 +2745,7 @@ def _mechanical_note(path: Path, start: int = 0) -> str:
         fh.seek(start)
         for raw in fh:
             try:
-                rec = json.loads(raw.decode("utf-8", errors="replace"))
+                rec = _as_claude(json.loads(raw.decode("utf-8", errors="replace")))
             except Exception:
                 continue
             if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
@@ -2823,7 +2886,16 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
     if line_count < 20:  # an accidentally opened session — nothing to recap
         return f"skip:short {line_count} lines"
 
-    memory_dir = transcript.parent / "memory"
+    # A Codex session's note goes where the project's Claude Code notes are:
+    # session-history finds both there, whichever agent opens the folder next.
+    codex_cwd = _codex_cwd(transcript)
+    if codex_cwd is None:
+        memory_dir = transcript.parent / "memory"
+    else:
+        cwd = codex_cwd or str(data.get("cwd") or "")
+        if not cwd:
+            return "skip:no-cwd"
+        memory_dir = claude_project_dir(Path(cwd)) / "memory"
     try:
         memory_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -2852,7 +2924,7 @@ def _recap(data: dict[str, Any], *, answer_by: int | None = None) -> str:
 
     # The date and the session, the same for every rewrite of the note. Not a
     # line of the answer: the first one is whatever the model opened with.
-    desc = f"Session recap {day} ({sid})"
+    desc = f"Session recap {day} ({sid})" + ("" if codex_cwd is None else ", Codex")
 
     def index(path: Path) -> None:
         _index_tracked(session_id, path)

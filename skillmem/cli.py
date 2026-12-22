@@ -1440,8 +1440,11 @@ def _patch_settings_hook(
     matcher: str | None = None,
     timeout: int = 10,
     db: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Add a hook into ``~/.claude/settings.json`` if not already present.
+    """Add a hook into ``~/.claude/settings.json`` if not already present
+    (or into Codex's ``hooks.json``, which has the same shape; ``extra`` is
+    what only that handler takes).
 
     Dedup is by the skillmem subcommand (argv after the binary), not the
     binary path: one event can carry several distinct skillmem hooks
@@ -1477,6 +1480,7 @@ def _patch_settings_hook(
         if repointed:
             keep["command"] = cmd_str
             keep["timeout"] = timeout
+            keep.update(extra or {})
         for group, h in matches[1:]:       # the same hook wired twice runs twice
             group["hooks"].remove(h)
             if not group["hooks"]:         # only the group we emptied; an equal foreign one stays
@@ -1490,7 +1494,8 @@ def _patch_settings_hook(
         return _write_config(settings_json, data, {
             "changed": True, "updated": f"hooks.{event}: {' '.join(args)} — {what}"})
     group: dict[str, Any] = {
-        "hooks": [{"type": "command", "command": cmd_str, "timeout": timeout}]
+        "hooks": [{"type": "command", "command": cmd_str, "timeout": timeout,
+                   **(extra or {})}]
     }
     if matcher:
         group["matcher"] = matcher
@@ -1498,6 +1503,50 @@ def _patch_settings_hook(
     return _write_config(settings_json, data, {
         "changed": True, "added": f"hooks.{event}: {' '.join(args) or 'migrate'}"})
 
+
+
+# Codex runs hooks of the same shape from ~/.codex/hooks.json: the ones that
+# read memory, and Stop's recap, which is put together without a model. Not
+# SessionEnd's (Codex gives it 3s, and that recap is `claude -p`), and not
+# test-witness, which reads Claude Code's tool output.
+CODEX_HOOKS: tuple[tuple[str, list[str], str | None, int], ...] = (
+    ("SessionStart", ["inject", "--types", "user,feedback", "--budget", "2000"], None, 10),
+    ("SessionStart", ["hook", "rules-index"], None, 10),
+    ("SessionStart", ["hook", "session-history"], None, 10),
+    ("UserPromptSubmit", ["hook", "auto-recall"], None, 10),
+    ("PreToolUse", ["hook", "tool-recall"], "Bash", 10),
+    ("Stop", ["hook", "session-recap"], None, RECAP_HOOK_LIMIT["Stop"]),
+)
+# Codex replaces a hook's context above ~2500 tokens with a preview and a file
+# path unless the handler asks for more; a briefing in Cyrillic is above it
+CODEX_CONTEXT_LIMIT = 6000
+
+
+def _patch_codex_hooks(hooks_json: Path, binary: Path, db: str | None) -> list[dict[str, Any]]:
+    return [_patch_settings_hook(
+                hooks_json, binary, event=event, args=args, matcher=matcher, timeout=timeout,
+                db=db,
+                # Stop adds no context, and Codex warns about the key there
+                extra=None if event == "Stop" else {"additionalContextLimit": CODEX_CONTEXT_LIMIT})
+            for event, args, matcher, timeout in CODEX_HOOKS]
+
+
+# Gemini CLI: the same shape in ~/.gemini/settings.json, its own event names,
+# milliseconds. BeforeTool takes no added context and `inject` prints plain
+# text, which Gemini shows to the user instead of the model: neither is wired.
+# ponytail: no recap of a Gemini session (its transcript is another format);
+# add a reader beside _as_claude when a handoff from Gemini is wanted.
+GEMINI_HOOKS: tuple[tuple[str, list[str]], ...] = (
+    ("SessionStart", ["hook", "rules-index"]),
+    ("SessionStart", ["hook", "session-history"]),
+    ("BeforeAgent", ["hook", "auto-recall"]),
+)
+
+
+def _patch_gemini_hooks(settings_json: Path, binary: Path, db: str | None) -> list[dict[str, Any]]:
+    return [_patch_settings_hook(settings_json, binary, event=event, args=args,
+                                 timeout=10_000, db=db)
+            for event, args in GEMINI_HOOKS]
 
 
 def _skillmem_argv(cmd: str) -> list[str] | None:
@@ -1743,12 +1792,18 @@ def init(
     if codex:
         report["codex_config"] = _patch_codex_config(
             Path.home() / ".codex" / "config.toml", _mcp_bin(mcp_binary), db_env=db_override)
+        if hooks_mode == "full":
+            report["codex_hooks"] = _patch_codex_hooks(
+                Path.home() / ".codex" / "hooks.json", _venv_script("skillmem"), db_override)
 
     for agent, wanted in {"cursor": cursor, "windsurf": windsurf, "gemini": gemini}.items():
         if wanted:
             report[f"{agent}_config"] = _patch_mcp_servers_json(
                 _agent_config_path(MCP_JSON_AGENTS[agent][0]), _mcp_bin(mcp_binary),
                 agent=agent, db_env=db_override)
+    if gemini and hooks_mode == "full":
+        report["gemini_hooks"] = _patch_gemini_hooks(
+            _agent_config_path(MCP_JSON_AGENTS["gemini"][0]), _venv_script("skillmem"), db_override)
 
     if opencode:
         report["opencode_config"] = _patch_opencode_json(
@@ -1778,6 +1833,9 @@ def init(
         click.echo(f"Done. Open {wired[0]} — the mem_* tools will be there.")
     else:
         click.echo("Done. Open `claude` in any project — the mem_* tools will be there.")
+    if any(r.get("changed") for r in report.get("codex_hooks", ())):
+        click.echo("Codex runs a new hook only after you review it: open `codex`, "
+                   "type /hooks and trust the skillmem ones.")
     click.echo("Undo: skillmem uninstall")
     if any(m["failed"] for m in report.get("migrations", ())):   # as `migrate` (INV-08)
         click.echo("some memory files failed to import — see migrations above", err=True)
@@ -1825,6 +1883,12 @@ def uninstall(ctx: click.Context, claude_code: bool, codex: bool,
                 f"mcp_servers.skillmem from config.toml (backup: {r['backup']})")
         elif r.get("reason") not in (None, "no config.toml", "skillmem MCP not configured"):
             report["warnings"].append(f"codex: {r['reason']}")   # parse failure, refusal, ...
+        codex_hooks = Path.home() / ".codex" / "hooks.json"
+        r = _unpatch_settings(codex_hooks)
+        if r["changed"]:
+            report["removed"].append(f"Codex hooks pointing to skillmem (backup: {r['backup']})")
+        elif r["reason"].startswith("could not parse"):
+            report["warnings"].append(f"could not parse {codex_hooks}")
 
     if editors:
         for agent, (parts, label) in MCP_JSON_AGENTS.items():
@@ -1832,6 +1896,9 @@ def uninstall(ctx: click.Context, claude_code: bool, codex: bool,
             if r.get("changed"):
                 report["removed"].append(
                     f"mcpServers.skillmem from {label} (backup: {r['backup']})")
+        r = _unpatch_settings(_agent_config_path(MCP_JSON_AGENTS["gemini"][0]))
+        if r["changed"]:
+            report["removed"].append(f"Gemini CLI hooks pointing to skillmem (backup: {r['backup']})")
         r = _unpatch_opencode_json(_agent_config_path(OPENCODE_CONFIG))
         if r.get("changed"):
             report["removed"].append(

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **`init --codex` writes the memory's hooks for the Codex CLI** to
+  `~/.codex/hooks.json`: the briefing at session start, recall on a prompt and
+  before a shell command, a recap when a turn ends. Until now Codex had the
+  MCP tools only, and used the memory when it thought to. Codex runs a new
+  hook only after its owner has trusted it in `/hooks`. `uninstall` removes
+  them and leaves the owner's hooks.
+- **Claude Code and Codex are told where the other stopped.** A Codex
+  session's recap is put together from its rollout with no model and is
+  written to the notes of the folder it ran in, where Claude Code's recaps
+  are; each agent is shown them at session start.
+- **`init --gemini` writes the reading hooks for Gemini CLI** into
+  `~/.gemini/settings.json`: the rules and the last recaps at session start,
+  recall on a prompt. A Gemini session leaves no recap of its own yet.
+
 ## 0.13.1
 
 Hardening: what the secret filter cuts and where it is applied, a recap child
